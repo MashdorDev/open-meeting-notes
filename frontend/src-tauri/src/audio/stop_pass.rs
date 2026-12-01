@@ -100,6 +100,10 @@ pub async fn api_improve_transcript<R: Runtime>(
         .map_err(|e| format!("Failed to read the meeting: {}", e))?
         .flatten();
     let folder = folder.ok_or("This meeting has no recording folder")?;
+    // The pass gives up whenever a recording runs, so refuse up front.
+    if super::recording_commands::is_recording() {
+        return Err("Stop the recording first, then improve the transcript".to_string());
+    }
     let _guard = RetranscriptionGuard::acquire_for_stop_pass()
         .map_err(|_| "The transcript is already being improved or retranscribed, try again when it finishes".to_string())?;
     run_and_report(&app, pool, &meeting_id, &folder)

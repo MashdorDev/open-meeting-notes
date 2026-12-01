@@ -13,6 +13,10 @@ import { ConfirmationModal } from '@/components/ConfirmationModel/confirmation-m
 import { useConfig } from '@/contexts/ConfigContext';
 
 
+// Meetings whose on-demand pass is running. The pass outlives this component
+// (switching meetings unmounts it), so the spinner is restored from here.
+const improvingMeetings = new Set<string>();
+
 interface TranscriptButtonGroupProps {
   transcriptCount: number;
   onCopyTranscript: () => void;
@@ -31,7 +35,7 @@ export function TranscriptButtonGroup({
   meetingFolderPath,
   onRefetchTranscripts,
 }: TranscriptButtonGroupProps) {
-  const { betaFeatures } = useConfig();
+  const { betaFeatures, transcriptModelConfig } = useConfig();
   const [showRetranscribeDialog, setShowRetranscribeDialog] = useState(false);
   // Whether the stop pass rewrote lines whose live text can be restored.
   const [hasLiveText, setHasLiveText] = useState(false);
@@ -40,6 +44,10 @@ export function TranscriptButtonGroup({
   // The meeting shown now, so a reply for a meeting left behind is ignored.
   const meetingIdRef = useRef(meetingId);
   meetingIdRef.current = meetingId;
+
+  useEffect(() => {
+    setImproving(!!meetingId && improvingMeetings.has(meetingId));
+  }, [meetingId]);
 
   const checkLiveText = useCallback(async () => {
     if (!meetingId) return;
@@ -83,18 +91,22 @@ export function TranscriptButtonGroup({
   // from `meeting-transcript-refined`, which the pass emits when it changes any.
   const handleImproveTranscript = useCallback(async () => {
     if (!meetingId) return;
+    improvingMeetings.add(meetingId);
     setImproving(true);
+    let message: () => void;
     try {
       const lines = await invoke<number>('api_improve_transcript', { meetingId });
-      if (lines === 0) {
-        toast.info('No line changed');
-      } else {
-        toast.success(lines === 1 ? 'Improved 1 line' : `Improved ${lines} lines`);
-      }
+      message = () => lines === 0
+        ? toast.info('No line changed')
+        : toast.success(lines === 1 ? 'Improved 1 line' : `Improved ${lines} lines`);
     } catch (error) {
-      toast.error(String(error));
+      message = () => toast.error(String(error));
     } finally {
+      improvingMeetings.delete(meetingId);
+    }
+    if (meetingIdRef.current === meetingId) {
       setImproving(false);
+      message();
     }
   }, [meetingId]);
 
@@ -155,7 +167,7 @@ export function TranscriptButtonGroup({
           </Button>
         )}
 
-        {meetingId && meetingFolderPath && !hasLiveText && (
+        {meetingId && meetingFolderPath && !hasLiveText && transcriptModelConfig.provider === 'parakeet' && (
           <Button
             size="sm"
             variant="outline"
