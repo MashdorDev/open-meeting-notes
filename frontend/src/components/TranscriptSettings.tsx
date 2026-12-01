@@ -8,6 +8,7 @@ import { Eye, EyeOff, Lock, Unlock } from 'lucide-react';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
 import { MeetingLanguagePicker } from './MeetingLanguagePicker';
+import { WordFixes } from './WordFixes';
 
 
 export interface TranscriptModelProps {
@@ -108,6 +109,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                         shownProvider={uiProvider}
                         onUseWhisper={() => setUiProvider('localWhisper')}
                     />
+                    <WordFixes />
                     <div>
                         <Label className="block text-sm font-medium text-gray-700 mb-1">
                             Transcript Model

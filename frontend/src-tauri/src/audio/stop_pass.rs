@@ -9,6 +9,7 @@ use super::retranscription::{
     find_audio_file, split_long_segments, RetranscriptionGuard,
     VAD_REDEMPTION_TIME_MS,
 };
+use super::transcription::word_fixes::{apply as apply_word_fixes, WordFix};
 use super::transcription::words::{shift_words, words_from_pieces, words_to_json, TranscriptWord};
 use super::vad::{get_speech_chunks, SpeechSegment};
 use crate::parakeet_engine::ParakeetModel;
@@ -68,7 +69,8 @@ async fn run_and_report<R: Runtime>(
 ) -> Result<usize> {
     let started = std::time::Instant::now();
     *RUNNING_MEETING.lock().unwrap_or_else(|p| p.into_inner()) = Some(meeting_id.to_string());
-    let result = run(pool, meeting_id, Path::new(folder_path)).await;
+    let fixes = super::transcription::word_fixes::load(app);
+    let result = run(pool, meeting_id, Path::new(folder_path), &fixes).await;
     *RUNNING_MEETING.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let _ = app.emit("stop-pass-finished", serde_json::json!({ "meeting_id": meeting_id }));
     match &result {
@@ -180,7 +182,7 @@ async fn uses_parakeet(pool: &SqlitePool) -> Result<bool> {
     Ok(provider.as_deref() == Some("parakeet"))
 }
 
-async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path) -> Result<usize> {
+async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path, fixes: &[WordFix]) -> Result<usize> {
     // Resolved before decoding so a missing model fails early.
     let full_precision = full_precision_dir().await?;
     let int8 = match full_precision {
@@ -243,7 +245,7 @@ async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path) -> Result<usize
     if words.is_empty() {
         return Ok(0);
     }
-    store(pool, meeting_id, words).await
+    store(pool, meeting_id, words, fixes).await
 }
 
 /// Stops the pass when a new recording started and needs the CPU for its
@@ -307,7 +309,7 @@ async fn load_model(dir: PathBuf, quantized: bool) -> Result<ParakeetModel> {
 /// Writes the new words onto the meeting's lines in one transaction. Lines
 /// that get no words keep their live text; `live_text` and `live_words` keep
 /// the first live version, so running again never loses it.
-async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>) -> Result<usize> {
+async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>, fixes: &[WordFix]) -> Result<usize> {
     let mut tx = pool.begin().await?;
     let lines: Vec<(String, f64, f64, Option<String>)> = sqlx::query_as(
         "SELECT id, audio_start_time, audio_end_time, speaker FROM transcripts
@@ -327,7 +329,12 @@ async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>) 
         if line_words.is_empty() {
             continue;
         }
-        let text = line_words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        let mut text = line_words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        let mut line_words = line_words;
+        if let Some((fixed_text, fixed_words)) = apply_word_fixes(&text, &line_words, fixes) {
+            text = fixed_text;
+            line_words = fixed_words;
+        }
         // live_words is keyed on live_text, not on itself: live words can be
         // NULL, and a later run must not store its own words as the live ones.
         sqlx::query(

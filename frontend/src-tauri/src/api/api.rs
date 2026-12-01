@@ -1106,6 +1106,8 @@ pub async fn api_save_transcript<R: Runtime>(
             crate::audio::recording_saver::settle_own_voice(&mut segment.speaker, &mut segment.speaker_label, &own_voice);
         }
     }
+    let fixes = crate::audio::transcription::word_fixes::load(&app);
+    crate::audio::transcription::word_fixes::apply_to_segments(&mut transcripts_to_save, &fixes);
 
 
     let pool = state.db_manager.pool();
