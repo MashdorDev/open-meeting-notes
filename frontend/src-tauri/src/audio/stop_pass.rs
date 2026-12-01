@@ -348,6 +348,9 @@ async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>) 
 }
 
 const TOUCH_SECONDS: f64 = 0.001;
+/// The live VAD's pre-speech padding (vad.rs): the most one source's lines
+/// overlap without two voices.
+const VAD_PADDING_SECONDS: f64 = 0.3;
 
 /// A live line's place on the recording, and which source (`mic` or
 /// `system`) it was heard on.
@@ -358,8 +361,9 @@ struct Span<'a> {
 }
 
 /// Groups words by line, in the order of `spans`. Lines that overlap a line
-/// from the other source never get words: the recording is mixed, so a word
-/// there cannot be given to one voice. A word that starts anywhere inside
+/// from the other source, or any line by more than VAD padding, never get
+/// words: the recording is mixed, so a word there cannot be given to one
+/// voice. A word that starts anywhere inside
 /// such a line's span is dropped. Any other word goes to the eligible line whose span holds its
 /// start, else to the nearest eligible line within MAX_WORD_DISTANCE_SECONDS,
 /// else it is dropped. Words keep their order.
@@ -368,11 +372,14 @@ fn assign_words(spans: &[Span], words: Vec<TranscriptWord>) -> Vec<Vec<Transcrip
     // rounded along two different paths, so a touching pair can disagree by a
     // float step. Less than a millisecond of overlap is not two voices at once.
     // One source's own lines overlap by up to 0.2 s of VAD pre-speech padding;
-    // that is one stream, not two voices.
+    // that is one stream, not two voices. The source column alone cannot
+    // tell: a system line in the user's own voice is saved as 'mic', so a
+    // longer overlap is two voices whatever the labels say.
     let overlaps = |a: &Span, b: &Span| {
-        a.source != b.source
-            && ((a.start + TOUCH_SECONDS < b.end && b.start + TOUCH_SECONDS < a.end)
-                || (a.start == b.start && a.end == b.end))
+        let shared = a.end.min(b.end) - a.start.max(b.start);
+        let same = a.start == b.start && a.end == b.end;
+        (a.source != b.source && (shared > TOUCH_SECONDS || same))
+            || shared > VAD_PADDING_SECONDS
     };
     let mut eligible = vec![true; spans.len()];
     for i in 0..spans.len() {
@@ -437,6 +444,15 @@ mod tests {
     fn lines_from_both_sources_that_overlap_get_no_words() {
         let spans = [span(10.0, 22.5, "mic"), span(22.0, 34.0, "system")];
         let per_line = assign_words(&spans, vec![word("one", 15.0), word("two", 25.0)]);
+        assert!(per_line.iter().all(|w| w.is_empty()));
+    }
+
+    #[test]
+    fn a_long_overlap_is_two_voices_even_with_one_label() {
+        // A call-side line matched to the user's voice is saved as 'mic' and
+        // talks over a real mic line.
+        let spans = [span(100.0, 104.0, "mic"), span(101.0, 106.0, "mic")];
+        let per_line = assign_words(&spans, vec![word("one", 100.5), word("two", 102.0)]);
         assert!(per_line.iter().all(|w| w.is_empty()));
     }
 
