@@ -183,13 +183,17 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       const saveResponse = await storageService.saveMeeting(
         metadata.title,
         formattedTranscripts,
-        folderPath ?? null
+        folderPath ?? null,
+        true
       );
 
       const savedMeetingId = saveResponse.meeting_id;
 
+      // An already saved meeting keeps the summary language it has.
       try {
-        await applyPinnedSummaryLanguageToMeeting(savedMeetingId);
+        if (saveResponse.status !== 'already_saved') {
+          await applyPinnedSummaryLanguageToMeeting(savedMeetingId);
+        }
       } catch (error) {
         console.warn('Failed to apply pinned summary language to recovered meeting:', error);
         toast.warning('Could not apply default summary language', {
