@@ -974,6 +974,8 @@ pub fn run() {
             audio::retranscription::is_retranscription_in_progress_command,
             audio::stop_pass::api_meeting_has_live_text,
             audio::stop_pass::api_restore_live_text,
+            audio::stop_pass::api_improve_transcript,
+            audio::stop_pass::api_stop_pass_meeting,
             // Import audio commands
             audio::import::select_and_validate_audio_command,
             audio::import::validate_audio_file_command,

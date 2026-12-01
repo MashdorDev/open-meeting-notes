@@ -47,22 +47,80 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>, pool: SqlitePool, meeting_id: String
             info!("Stop pass for {meeting_id}: skipped, a retranscription is running");
             return;
         };
-        let started = std::time::Instant::now();
-        match run(&pool, &meeting_id, Path::new(&folder_path)).await {
-            Ok(0) => info!("Stop pass for {meeting_id}: no line changed"),
-            Ok(lines_updated) => {
-                info!(
-                    "Stop pass for {meeting_id}: updated {lines_updated} lines in {:.1}s",
-                    started.elapsed().as_secs_f64()
-                );
-                let _ = app.emit(
-                    "meeting-transcript-refined",
-                    serde_json::json!({ "meeting_id": meeting_id, "lines_updated": lines_updated }),
-                );
-            }
-            Err(e) => warn!("Stop pass for {meeting_id}: kept the live text: {e}"),
-        }
+        let _ = run_and_report(&app, &pool, &meeting_id, &folder_path).await;
     });
+}
+
+/// The meeting the stop pass is working on, automatic or on demand, so a
+/// meeting page opened mid-pass can show it. `stop-pass-finished` clears it.
+static RUNNING_MEETING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[tauri::command]
+pub fn api_stop_pass_meeting() -> Option<String> {
+    RUNNING_MEETING.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+async fn run_and_report<R: Runtime>(
+    app: &AppHandle<R>,
+    pool: &SqlitePool,
+    meeting_id: &str,
+    folder_path: &str,
+) -> Result<usize> {
+    let started = std::time::Instant::now();
+    *RUNNING_MEETING.lock().unwrap_or_else(|p| p.into_inner()) = Some(meeting_id.to_string());
+    let result = run(pool, meeting_id, Path::new(folder_path)).await;
+    *RUNNING_MEETING.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let _ = app.emit("stop-pass-finished", serde_json::json!({ "meeting_id": meeting_id }));
+    match &result {
+        Ok(0) => info!("Stop pass for {meeting_id}: no line changed"),
+        Ok(lines_updated) => {
+            info!(
+                "Stop pass for {meeting_id}: updated {lines_updated} lines in {:.1}s",
+                started.elapsed().as_secs_f64()
+            );
+            let _ = app.emit(
+                "meeting-transcript-refined",
+                serde_json::json!({ "meeting_id": meeting_id, "lines_updated": lines_updated }),
+            );
+        }
+        Err(e) => warn!("Stop pass for {meeting_id}: kept the live text: {e}"),
+    }
+    result
+}
+
+/// Runs the stop pass on a saved meeting now and waits for it: for a meeting
+/// the pass never reached (saved by a build without it, or skipped because a
+/// retranscription was running). Running it again is safe: the first live
+/// text stays in `live_text`.
+#[tauri::command]
+pub async fn api_improve_transcript<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_id: String,
+    state: tauri::State<'_, crate::state::AppState>,
+) -> Result<usize, String> {
+    let pool = state.db_manager.pool();
+    let parakeet = uses_parakeet(pool)
+        .await
+        .map_err(|e| format!("Failed to read the transcription settings: {}", e))?;
+    if !parakeet {
+        return Err("Improving the transcript needs Parakeet as the transcription model".to_string());
+    }
+    let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
+        .bind(&meeting_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("Failed to read the meeting: {}", e))?
+        .flatten();
+    let folder = folder.ok_or("This meeting has no recording folder")?;
+    // The pass gives up whenever a recording runs, so refuse up front.
+    if super::recording_commands::is_recording() {
+        return Err("Stop the recording first, then improve the transcript".to_string());
+    }
+    let _guard = RetranscriptionGuard::acquire_for_stop_pass()
+        .map_err(|_| "The transcript is already being improved or retranscribed, try again when it finishes".to_string())?;
+    run_and_report(&app, pool, &meeting_id, &folder)
+        .await
+        .map_err(|e| format!("Could not improve the transcript: {}", e))
 }
 
 /// Whether the stop pass rewrote any line of the meeting, so its live
