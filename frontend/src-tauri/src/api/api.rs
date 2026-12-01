@@ -1065,6 +1065,23 @@ pub async fn api_save_transcript<R: Runtime>(
         auth_token.is_some()
     );
 
+    // A recording folder is saved once. Recovery can offer a meeting again
+    // when its checkpoints outlived the save (2026-12-01: a crashed meeting
+    // already saved came back as a second copy of all 268 lines).
+    if let Some(folder) = &folder_path {
+        let existing = meeting_saved_from_folder(state.db_manager.pool(), folder)
+            .await
+            .map_err(|e| format!("Failed to look up the meeting folder: {}", e))?;
+        if let Some(meeting_id) = existing {
+            log_info!("Folder already saved as meeting {}; not saving it again", meeting_id);
+            return Ok(serde_json::json!({
+                "status": "success",
+                "message": "Meeting was already saved",
+                "meeting_id": meeting_id
+            }));
+        }
+    }
+
     // Convert serde_json::Value to TranscriptSegment
     let mut transcripts_to_save: Vec<TranscriptSegment> = transcripts
         .into_iter()
@@ -1138,6 +1155,14 @@ pub async fn api_save_transcript<R: Runtime>(
             Err(format!("Failed to save transcript: {}", e))
         }
     }
+}
+
+/// The meeting already saved from this recording folder, if any.
+async fn meeting_saved_from_folder(pool: &sqlx::SqlitePool, folder: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM meetings WHERE folder_path = ? ORDER BY created_at LIMIT 1")
+        .bind(folder)
+        .fetch_optional(pool)
+        .await
 }
 
 /// Trims a typed speaker name; blank clears it.
@@ -1991,6 +2016,16 @@ mod external_url_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_recording_folder_maps_to_the_meeting_saved_from_it() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, folder_path TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO meetings VALUES ('m1', 'Saved', '2026-11-30T17:03:14Z', 'C:/rec/Meeting 30_11'), ('m2', 'No folder', '2026-11-30T18:00:00Z', NULL)")
+            .execute(&pool).await.unwrap();
+        assert_eq!(meeting_saved_from_folder(&pool, "C:/rec/Meeting 30_11").await.unwrap().as_deref(), Some("m1"));
+        assert_eq!(meeting_saved_from_folder(&pool, "C:/rec/Meeting 01_12").await.unwrap(), None);
+    }
 
     #[tokio::test]
     async fn recent_meetings_come_newest_first_with_length_and_names() {
