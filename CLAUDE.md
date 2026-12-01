@@ -366,11 +366,13 @@ $env:RUST_LOG="debug"; ./clean_run_windows.bat
 
 3. **Whisper Model Loading**: Models are loaded once and cached. Changing models requires app restart or manual unload/reload.
 
-4. **No Separate Backend Dependency**: Meeting persistence, transcription, and LLM features are handled by the Tauri app. The old Python/FastAPI backend was removed; do not reintroduce one.
+4. **Polled commands stay sync on Windows**: the `AppHandle` holds a non-atomic `Rc` (tao), so `is_recording` / `get_recording_state` and similar frequently polled commands are plain `fn` (main thread), never `async fn`. See docs/architecture.md, "Threading on Windows".
 
-5. **File Paths**: Use Tauri's path APIs (`downloadDir`, etc.) for cross-platform compatibility. Never hardcode paths.
+5. **No Separate Backend Dependency**: Meeting persistence, transcription, and LLM features are handled by the Tauri app. The old Python/FastAPI backend was removed; do not reintroduce one.
 
-6. **Audio Permissions**: Request permissions early. macOS requires both microphone AND screen recording for system audio.
+6. **File Paths**: Use Tauri's path APIs (`downloadDir`, etc.) for cross-platform compatibility. Never hardcode paths.
+
+7. **Audio Permissions**: Request permissions early. macOS requires both microphone AND screen recording for system audio.
 
 ## Repository-Specific Conventions
 
@@ -381,7 +383,6 @@ $env:RUST_LOG="debug"; ./clean_run_windows.bat
   - `main`: Stable releases
   - `fix/*`: Bug fixes
   - `enhance/*`: Feature enhancements
-  - Current: `fix/audio-mixing` (working on audio pipeline improvements)
 
 ## Key Files Reference
 
@@ -394,6 +395,12 @@ $env:RUST_LOG="debug"; ./clean_run_windows.bat
 - [frontend/src-tauri/src/audio/recording_manager.rs](frontend/src-tauri/src/audio/recording_manager.rs) - Recording orchestration
 - [frontend/src-tauri/src/audio/pipeline.rs](frontend/src-tauri/src/audio/pipeline.rs) - Audio mixing and VAD
 - [frontend/src-tauri/src/audio/recording_saver.rs](frontend/src-tauri/src/audio/recording_saver.rs) - Audio file writing
+- [frontend/src-tauri/src/audio/stop_pass.rs](frontend/src-tauri/src/audio/stop_pass.rs) - Post-save re-transcription (stop pass, Improve, Restore live text)
+- [frontend/src-tauri/src/audio/incremental_saver.rs](frontend/src-tauri/src/audio/incremental_saver.rs) - Checkpoints and crash recovery
+
+**Speakers**:
+- [frontend/src-tauri/src/diarization/session.rs](frontend/src-tauri/src/diarization/session.rs) - Live clustering into Speaker N labels
+- [frontend/src-tauri/src/diarization/voiceprints.rs](frontend/src-tauri/src/diarization/voiceprints.rs) - speakers.json, speakers-live.json, folds, own voice, name guesses
 
 **UI Components**:
 - [frontend/src/app/page.tsx](frontend/src/app/page.tsx) - Main recording interface

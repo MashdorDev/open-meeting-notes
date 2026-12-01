@@ -74,3 +74,34 @@ For audio changes, start in the relevant subsystem:
 Local speech recognition is implemented through the Whisper and Parakeet providers under [audio/transcription/](../frontend/src-tauri/src/audio/transcription/). Whisper model discovery, downloads, loading, and cached context are managed by [whisper_engine.rs](../frontend/src-tauri/src/whisper_engine/whisper_engine.rs).
 
 Model directories and acceleration behavior depend on application configuration and the compiled backend. Use the current initialization and loading code as the source of truth rather than hardcoding storage paths or assuming runtime GPU fallback. See the [build instructions](BUILDING.md) and [GPU acceleration guide](GPU_ACCELERATION.md) for platform setup.
+
+## Speakers
+
+Live diarization runs beside transcription ([diarization/](../frontend/src-tauri/src/diarization/)). The microphone side is always "Me". On the system side, [session.rs](../frontend/src-tauri/src/diarization/session.rs) embeds each speech segment (CAM++) and clusters the embeddings into `Speaker N` labels.
+
+[voiceprints.rs](../frontend/src-tauri/src/diarization/voiceprints.rs) owns the per-meeting speaker files in the recording folder:
+
+| File | Written | Holds |
+| --- | --- | --- |
+| `speakers-live.json` | every 30 s while recording | the voices so far, so a crash does not lose them; removed on a clean stop |
+| `speakers.json` | at stop | one voiceprint per label, plus any name guessed for it |
+| `speaker-folds.json` | at stop | labels with a single line, folded into their closest voice (or unlabelled) |
+| `own-voice.json` | at stop | call-side labels that are really the user's own voice coming back through the call |
+
+Saving the transcript applies the folds and the own-voice list. Names the user gives in the speaker dialog are stored on the lines (`speaker_name`) and become voice samples, so a later meeting can guess the same name when that voice returns (`speaker-guesses` event). A guess is never written to `speaker_name` until the user confirms it.
+
+## After a Meeting Is Saved
+
+When the transcript provider is Parakeet, saving a meeting starts the stop pass ([stop_pass.rs](../frontend/src-tauri/src/audio/stop_pass.rs)) in the background. It decodes the whole recording, cuts it into chunks of about 25 s at silences, transcribes them with the full-precision Parakeet model when it is downloaded (int8 otherwise), and moves each word onto the live line that covers it. Lines keep their speaker and name. The first live text is kept in `live_text` / `live_words`, so "Restore live text" can put it back.
+
+- The pass holds the retranscription guard, so it never runs alongside a retranscription, a restore or another pass, and it gives up if a recording starts.
+- "Improve" on a meeting page runs the same pass on demand (`api_improve_transcript`) for a meeting the automatic pass never reached.
+- `api_stop_pass_meeting` reports which meeting the pass is on, and `stop-pass-finished` fires when it ends; `meeting-transcript-refined` fires when lines changed, and the meeting page refreshes them in place.
+
+## Crash Recovery
+
+[incremental_saver.rs](../frontend/src-tauri/src/audio/incremental_saver.rs) writes the recording in checkpoints while it runs. On the next start the frontend offers to recover an interrupted meeting; `recover_audio_from_checkpoints` joins the checkpoints into the recording and, before that, finishes `speakers-live.json` into the same speaker files a clean stop writes, so the recovered meeting gets the same folds.
+
+## Threading on Windows
+
+On Windows the Tauri `AppHandle` holds a non-atomic `Rc` from tao. A command the frontend polls often (`is_recording`, `get_recording_state`) is a plain `fn`, so it runs on the main thread, not an `async fn` that drops its webview handle on a tokio worker. Audio device enumeration is serialized behind one lock, since parallel WASAPI enumeration was the other suspect in a heap-corruption crash during long recordings.

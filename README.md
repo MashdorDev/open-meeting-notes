@@ -10,8 +10,11 @@
 ## What it does
 
 - **Transcribes locally** with Whisper or Parakeet. Audio never leaves the machine unless you pick a cloud summary provider.
-- **Labels who spoke**: your microphone is "Me", the other side of the call is split into Speaker 1, Speaker 2 and so on, and names found in the conversation are suggested for them.
-- **Keeps the recording**: every meeting can be played back from the app, or opened in its folder.
+- **Improves the transcript after the call**: with Parakeet, once a meeting is saved the app transcribes the whole recording again and puts the better words on the live lines. The live text stays one click away ("Restore live text"), and "Improve" runs the pass on any meeting that missed it.
+- **Labels who spoke**: your microphone is "Me", the other side of the call is split into Speaker 1, Speaker 2 and so on. Name a voice once and later meetings suggest that name when the voice comes back; names heard in the conversation are suggested too.
+- **Notices calls**: when Zoom, Teams, Slack, Discord, WhatsApp or a browser call (Meet) starts using the microphone, it offers to record.
+- **Keeps the recording**: every meeting can be played back from the app, with the spoken words lit as they play and a click on a time to jump there.
+- **Recovers from a crash**: a meeting cut off by a crash or power loss is rebuilt from its saved checkpoints on the next start.
 - **Summarizes** with a built-in local model, Ollama, or an API such as Claude, Groq, OpenRouter or any OpenAI-compatible endpoint.
 - **Removes speaker echo** from the microphone track, so the other side is not transcribed twice.
 - **Updates itself** from this repository's releases, signed with this project's own key.

@@ -37,6 +37,7 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 
 - Preserve both audio outputs: recordings receive mixed audio, while transcription receives VAD-selected speech. A change to one path must not silently break the other.
 - Preserve sample-rate conversions and the channel-drain/flush behavior during recording shutdown. Read the current pipeline and VAD implementation rather than assuming timing constants.
+- On Windows the Tauri `AppHandle` holds a non-atomic `Rc`: keep commands the frontend polls (`is_recording`, `get_recording_state`) as plain `fn` so they run on the main thread. See [docs/architecture.md](docs/architecture.md#threading-on-windows).
 - Follow existing shared-state synchronization and async boundaries. Do not block async tasks or audio callbacks with expensive work.
 - Use `perf_debug!()` and `perf_trace!()` for hot-path logging that should disappear in release builds. Keep pipeline and worker diagnostics aggregated rather than adding per-chunk logs.
 - Reuse `AudioBufferPool` where applicable instead of adding avoidable audio-buffer allocations.
@@ -56,6 +57,10 @@ See [build and platform setup](docs/BUILDING.md), [development commands and debu
 | Mixing, resampling, and VAD | [pipeline.rs](frontend/src-tauri/src/audio/pipeline.rs), [vad.rs](frontend/src-tauri/src/audio/vad.rs) |
 | Recording output | [recording_saver.rs](frontend/src-tauri/src/audio/recording_saver.rs) |
 | Transcription providers and workers | [transcription/](frontend/src-tauri/src/audio/transcription/) |
+| Speaker labels, voiceprints and name guesses | [diarization/](frontend/src-tauri/src/diarization/) |
+| Post-save re-transcription (stop pass, Improve, Restore live text) | [stop_pass.rs](frontend/src-tauri/src/audio/stop_pass.rs) |
+| Checkpoints and crash recovery | [incremental_saver.rs](frontend/src-tauri/src/audio/incremental_saver.rs) |
+| Call detection | [call_detect.rs](frontend/src-tauri/src/call_detect.rs) |
 | Whisper model loading and acceleration | [whisper_engine/](frontend/src-tauri/src/whisper_engine/) |
 | Parakeet model loading and inference | [parakeet_engine/](frontend/src-tauri/src/parakeet_engine/) |
 | Summary providers and orchestration | [summary/](frontend/src-tauri/src/summary/) |
