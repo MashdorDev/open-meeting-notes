@@ -5,6 +5,7 @@
 //! (tried 2026-12-01), so the fix is on the text.
 
 use super::words::TranscriptWord;
+use log::warn;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
@@ -18,20 +19,37 @@ pub struct WordFix {
     pub meant: String,
 }
 
-/// The saved list; empty when there is none or it cannot be read.
-pub fn load<R: Runtime>(app: &AppHandle<R>) -> Vec<WordFix> {
-    let Ok(store) = app.store(STORE_FILE) else {
-        return Vec::new();
-    };
-    store
-        .get(STORE_KEY)
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default()
+fn read<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<WordFix>, String> {
+    let store = app.store(STORE_FILE).map_err(|e| format!("Could not open word fixes: {e}"))?;
+    match store.get(STORE_KEY) {
+        None => Ok(Vec::new()),
+        Some(value) => serde_json::from_value(value).map_err(|e| format!("Could not read word fixes: {e}")),
+    }
 }
 
+/// The saved list for applying; empty (and logged) when it cannot be read.
+pub fn load<R: Runtime>(app: &AppHandle<R>) -> Vec<WordFix> {
+    read(app).unwrap_or_else(|e| {
+        warn!("{e}; saving without word fixes");
+        Vec::new()
+    })
+}
+
+/// An error, not an empty list, when the file cannot be read: Settings
+/// would otherwise save over the whole list with the first pair typed.
 #[tauri::command]
-pub fn get_word_fixes<R: Runtime>(app: AppHandle<R>) -> Vec<WordFix> {
-    load(&app)
+pub fn get_word_fixes<R: Runtime>(app: AppHandle<R>) -> Result<Vec<WordFix>, String> {
+    read(&app)
+}
+
+/// Applies the fixes to every segment about to be saved.
+pub fn apply_to_segments(segments: &mut [crate::api::TranscriptSegment], fixes: &[WordFix]) {
+    for segment in segments {
+        if let Some((text, words)) = apply(&segment.text, &segment.words, fixes) {
+            segment.text = text;
+            segment.words = words;
+        }
+    }
 }
 
 /// Saves the list, dropping pairs with a blank side.
@@ -47,9 +65,25 @@ pub fn set_word_fixes<R: Runtime>(app: AppHandle<R>, fixes: Vec<WordFix>) -> Res
     store.save().map_err(|e| format!("Could not save word fixes: {e}"))
 }
 
-/// A word without case or the punctuation around it, for matching.
+/// Splits a word into what comes before its letters, the letters, and what
+/// comes after: punctuation and a possessive ("Madriddo's," -> "Madriddo",
+/// "'s,"), so a fixed name keeps its possessive.
+fn split(word: &str) -> (&str, &str, &str) {
+    let start = word.find(|c: char| c.is_alphanumeric()).unwrap_or(word.len());
+    let end = word.rfind(|c: char| c.is_alphanumeric()).map_or(start, |i| i + word[i..].chars().next().map_or(1, char::len_utf8));
+    let mut core = &word[start..end];
+    for suffix in ["'s", "\u{2019}s", "'S", "\u{2019}S"] {
+        if core.len() > suffix.len() && core.ends_with(suffix) {
+            core = &core[..core.len() - suffix.len()];
+            break;
+        }
+    }
+    (&word[..start], core, &word[start + core.len()..])
+}
+
+/// A word without case, punctuation or possessive, for matching.
 fn bare(word: &str) -> String {
-    word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()
+    split(word).1.to_lowercase()
 }
 
 /// Applies the fixes to one line. With word times, the words are rewritten
@@ -98,13 +132,8 @@ pub fn apply(text: &str, words: &[TranscriptWord], fixes: &[WordFix]) -> Option<
 /// and after the last heard word is kept. Equal counts keep each word's
 /// time; otherwise the meant words share the heard words' span evenly.
 fn replace(heard: &[TranscriptWord], meant: &[&str]) -> Vec<TranscriptWord> {
-    let first = &heard[0].text;
-    let last = &heard[heard.len() - 1].text;
-    let lead: String = first.chars().take_while(|c| !c.is_alphanumeric()).collect();
-    let trail: String = {
-        let rev: String = last.chars().rev().take_while(|c| !c.is_alphanumeric()).collect();
-        rev.chars().rev().collect()
-    };
+    let lead = split(&heard[0].text).0;
+    let trail = split(&heard[heard.len() - 1].text).2;
     let (start, end) = (heard[0].start, heard[heard.len() - 1].end);
     let step = (end - start) / meant.len() as f64;
     meant
@@ -113,10 +142,10 @@ fn replace(heard: &[TranscriptWord], meant: &[&str]) -> Vec<TranscriptWord> {
         .map(|(k, word)| {
             let mut text = word.to_string();
             if k == 0 {
-                text.insert_str(0, &lead);
+                text.insert_str(0, lead);
             }
             if k == meant.len() - 1 {
-                text.push_str(&trail);
+                text.push_str(trail);
             }
             let (s, e) = if meant.len() == heard.len() {
                 (heard[k].start, heard[k].end)
@@ -166,6 +195,14 @@ mod tests {
         let (text, out) = apply("Minecraft, finale, family field, um", &[], &[fix("family field", "Family Feud")]).unwrap();
         assert_eq!(text, "Minecraft, finale, Family Feud, um");
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_possessive_is_kept() {
+        let (text, _) = apply("", &words("the Madriddo's prizes"), &[fix("Madriddo", "dreidel")]).unwrap();
+        assert_eq!(text, "the dreidel's prizes");
+        let (text, _) = apply("", &words("Lost Drive\u{2019}s team."), &[fix("lost drive", "Lost Tribe")]).unwrap();
+        assert_eq!(text, "Lost Tribe\u{2019}s team.");
     }
 
     #[test]

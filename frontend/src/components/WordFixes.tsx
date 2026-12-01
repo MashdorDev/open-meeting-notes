@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { ArrowRight, SpellCheck, X } from 'lucide-react';
@@ -18,14 +18,13 @@ interface WordFix {
  */
 export function WordFixes() {
   const [fixes, setFixes] = useState<WordFix[]>([]);
-
-  useEffect(() => {
-    invoke<WordFix[]>('get_word_fixes')
-      .then((saved) => setFixes(saved.length ? saved : [{ heard: '', meant: '' }]))
-      .catch((error) => console.error('Failed to load word fixes:', error));
-  }, []);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // Typed but not saved yet: closing Settings with the cursor in a field
+  // may unmount it without a blur.
+  const unsaved = useRef<WordFix[] | null>(null);
 
   const save = async (next: WordFix[]) => {
+    unsaved.current = null;
     try {
       await invoke('set_word_fixes', { fixes: next });
     } catch (error) {
@@ -33,8 +32,21 @@ export function WordFixes() {
     }
   };
 
+  useEffect(() => {
+    invoke<WordFix[]>('get_word_fixes')
+      .then((saved) => setFixes(saved.length ? saved : [{ heard: '', meant: '' }]))
+      .catch((error) => setLoadError(String(error)));
+    return () => {
+      if (unsaved.current) void save(unsaved.current);
+    };
+  }, []);
+
   const update = (index: number, field: keyof WordFix, value: string) =>
-    setFixes((current) => current.map((fix, i) => (i === index ? { ...fix, [field]: value } : fix)));
+    setFixes((current) => {
+      const next = current.map((fix, i) => (i === index ? { ...fix, [field]: value } : fix));
+      unsaved.current = next;
+      return next;
+    });
 
   const remove = (index: number) => {
     const next = fixes.filter((_, i) => i !== index);
@@ -51,6 +63,9 @@ export function WordFixes() {
       <p className="mx-1 mb-2 text-xs text-gray-500">
         Names the transcript gets wrong. Saved meetings show the right word.
       </p>
+      {loadError ? (
+        <p className="mx-1 text-xs text-red-600">{loadError}. Fix or remove word-fixes.json to edit the list.</p>
+      ) : (
       <div className="mx-1 space-y-2">
         {fixes.map((fix, index) => (
           <div key={index} className="flex items-center gap-2">
@@ -78,6 +93,7 @@ export function WordFixes() {
           Add a word
         </Button>
       </div>
+      )}
     </div>
   );
 }

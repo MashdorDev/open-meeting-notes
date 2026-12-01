@@ -1107,12 +1107,7 @@ pub async fn api_save_transcript<R: Runtime>(
         }
     }
     let fixes = crate::audio::transcription::word_fixes::load(&app);
-    for segment in &mut transcripts_to_save {
-        if let Some((text, words)) = crate::audio::transcription::word_fixes::apply(&segment.text, &segment.words, &fixes) {
-            segment.text = text;
-            segment.words = words;
-        }
-    }
+    crate::audio::transcription::word_fixes::apply_to_segments(&mut transcripts_to_save, &fixes);
 
 
     let pool = state.db_manager.pool();

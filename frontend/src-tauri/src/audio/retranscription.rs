@@ -523,6 +523,8 @@ async fn run_retranscription<R: Runtime>(
     for (segment, words) in segments.iter_mut().zip(all_words) {
         segment.words = words;
     }
+    let fixes = crate::audio::transcription::word_fixes::load(&app);
+    crate::audio::transcription::word_fixes::apply_to_segments(&mut segments, &fixes);
 
     // Save to database
     let app_state = app
