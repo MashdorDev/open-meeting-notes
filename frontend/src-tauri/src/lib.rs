@@ -975,6 +975,8 @@ pub fn run() {
             audio::stop_pass::api_meeting_has_live_text,
             audio::stop_pass::api_restore_live_text,
             audio::stop_pass::api_improve_transcript,
+            audio::transcription::word_fixes::get_word_fixes,
+            audio::transcription::word_fixes::set_word_fixes,
             audio::stop_pass::api_stop_pass_meeting,
             // Import audio commands
             audio::import::select_and_validate_audio_command,

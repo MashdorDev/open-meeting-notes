@@ -8,6 +8,7 @@ pub mod parakeet_provider;
 pub mod engine;
 pub mod worker;
 pub mod words;
+pub mod word_fixes;
 
 // Re-export commonly used types
 pub use provider::{TranscriptionError, TranscriptionProvider, TranscriptResult};
