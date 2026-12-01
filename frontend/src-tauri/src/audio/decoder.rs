@@ -452,6 +452,8 @@ pub fn decode_audio_file_with_progress(
         .ok_or_else(|| anyhow!("No audio track found in file"))?;
 
     let track_id = track.id;
+    let time_base = track.codec_params.time_base;
+    let mut first_ts: Option<u64> = None;
 
     // Get audio parameters
     let mut sample_rate = track
@@ -543,7 +545,15 @@ pub fn decode_audio_file_with_progress(
                 // Copy samples to buffer
                 if let Some(ref mut buf) = sample_buf {
                     buf.copy_interleaved_ref(decoded);
-                    all_samples.extend_from_slice(buf.samples());
+                    let first = *first_ts.get_or_insert(packet.ts());
+                    let at = time_base.map(|tb| {
+                        let frame = (packet.ts().saturating_sub(first) as u128
+                            * tb.numer as u128
+                            * sample_rate as u128
+                            / tb.denom as u128) as usize;
+                        frame * channels as usize
+                    });
+                    place_samples(&mut all_samples, at, buf.samples());
                 }
 
                 // Emit progress updates (every 10%)
@@ -590,9 +600,46 @@ pub fn decode_audio_file_with_progress(
     })
 }
 
+/// Writes a decoded packet at its timestamp. Recordings are 30 s AAC
+/// checkpoints joined with `ffmpeg -c copy`, which keeps each checkpoint's
+/// encoder priming and end padding (about 37 ms) but squeezes them into a few
+/// timestamp ticks. Appending every sample put the audio 1.7 s late after
+/// 23 minutes, against the live transcript's clock; overwriting from the
+/// packet's timestamp keeps the file's own timeline. A gap is filled with
+/// silence. Without a timestamp the samples are appended.
+fn place_samples(all_samples: &mut Vec<f32>, at: Option<usize>, samples: &[f32]) {
+    if let Some(at) = at {
+        if at < all_samples.len() {
+            all_samples.truncate(at);
+        } else {
+            all_samples.resize(at, 0.0);
+        }
+    }
+    all_samples.extend_from_slice(samples);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packets_overlapping_the_timeline_overwrite_the_earlier_tail() {
+        let mut all = Vec::new();
+        place_samples(&mut all, Some(0), &[1.0; 4]);
+        // A checkpoint join: the next packet starts one tick into the last.
+        place_samples(&mut all, Some(1), &[2.0; 4]);
+        place_samples(&mut all, Some(2), &[3.0; 4]);
+        assert_eq!(all, vec![1.0, 2.0, 3.0, 3.0, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn a_gap_in_the_timeline_is_filled_with_silence() {
+        let mut all = vec![1.0; 2];
+        place_samples(&mut all, Some(4), &[2.0; 2]);
+        assert_eq!(all, vec![1.0, 1.0, 0.0, 0.0, 2.0, 2.0]);
+        place_samples(&mut all, None, &[3.0]);
+        assert_eq!(all.len(), 7);
+    }
 
     #[test]
     fn test_decode_he_aac_uses_decoded_rate_not_container_rate() {
