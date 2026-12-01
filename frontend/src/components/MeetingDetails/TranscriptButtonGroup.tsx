@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { ButtonGroup } from '@/components/ui/button-group';
-import { Copy, FolderOpen, RefreshCw, RotateCcw } from 'lucide-react';
+import { Copy, FolderOpen, Loader2, RefreshCw, RotateCcw, Sparkles } from 'lucide-react';
 import Analytics from '@/lib/analytics';
 import { RetranscribeDialog } from './RetranscribeDialog';
 import { ConfirmationModal } from '@/components/ConfirmationModel/confirmation-modal';
@@ -36,6 +36,7 @@ export function TranscriptButtonGroup({
   // Whether the stop pass rewrote lines whose live text can be restored.
   const [hasLiveText, setHasLiveText] = useState(false);
   const [showRestoreConfirm, setShowRestoreConfirm] = useState(false);
+  const [improving, setImproving] = useState(false);
   // The meeting shown now, so a reply for a meeting left behind is ignored.
   const meetingIdRef = useRef(meetingId);
   meetingIdRef.current = meetingId;
@@ -77,6 +78,25 @@ export function TranscriptButtonGroup({
     }
     await checkLiveText();
   }, [meetingId, checkLiveText]);
+
+  // For a meeting the stop pass never reached. The page refreshes its lines
+  // from `meeting-transcript-refined`, which the pass emits when it changes any.
+  const handleImproveTranscript = useCallback(async () => {
+    if (!meetingId) return;
+    setImproving(true);
+    try {
+      const lines = await invoke<number>('api_improve_transcript', { meetingId });
+      if (lines === 0) {
+        toast.info('No line changed');
+      } else {
+        toast.success(lines === 1 ? 'Improved 1 line' : `Improved ${lines} lines`);
+      }
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setImproving(false);
+    }
+  }, [meetingId]);
 
   const handleRetranscribeComplete = useCallback(async () => {
     // Refetch transcripts to show the updated data
@@ -132,6 +152,23 @@ export function TranscriptButtonGroup({
           >
             <RefreshCw className="@[22rem]:mr-2" size={18} />
             <span className="hidden @[22rem]:inline">Enhance</span>
+          </Button>
+        )}
+
+        {meetingId && meetingFolderPath && !hasLiveText && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="px-2 @[22rem]:px-4"
+            onClick={() => {
+              Analytics.trackButtonClick('improve_transcript', 'meeting_details');
+              void handleImproveTranscript();
+            }}
+            disabled={improving || transcriptCount === 0}
+            title="Transcribe the recording again with Parakeet and put the better words on these lines"
+          >
+            {improving ? <Loader2 className="animate-spin @[22rem]:mr-2" size={18} /> : <Sparkles className="@[22rem]:mr-2" size={18} />}
+            <span className="hidden @[22rem]:inline">{improving ? 'Improving…' : 'Improve'}</span>
           </Button>
         )}
 
