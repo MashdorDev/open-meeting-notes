@@ -5,8 +5,23 @@ use log::{error, info};
 use super::configuration::AudioDevice;
 use super::platform;
 
+/// Serializes device enumeration across every caller and platform.
+///
+/// `list_audio_devices` is polled by the device monitor for the whole length of
+/// a recording and can also be called from the UI or the recording manager at
+/// any time, so two calls can land on two Tokio workers at once. The backends
+/// behind it are not safe to drive concurrently: alsa-lib's process-global
+/// config cache on Linux (see ALSA_GLOBAL_LOCK), and the COM/WASAPI enumerator
+/// on Windows, which walks a process-global device graph. Overlapping calls
+/// corrupt that state and the allocator eventually reports it as a double free
+/// or an invalid heap block, minutes after the corruption happened. Same class
+/// of failure as 3f3e53a, which serialized the Linux path only; this lock covers
+/// every platform and every caller.
+static ENUMERATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// List all available audio devices on the system
 pub async fn list_audio_devices() -> Result<Vec<AudioDevice>> {
+    let _guard = ENUMERATION_LOCK.lock().await;
     info!("🎙️ list_audio_devices: start");
     #[cfg(not(target_os = "linux"))]
     let host = cpal::default_host();
@@ -36,12 +51,14 @@ pub async fn list_audio_devices() -> Result<Vec<AudioDevice>> {
 
     // Add any additional devices from the default host.
     //
-    // On Linux this is intentionally disabled: configure_linux_audio() already
-    // provides every useful device (PulseAudio/PipeWire sources and sinks, or a
-    // filtered ALSA fallback). This block would otherwise re-inject all raw ALSA
-    // PCM names as Output devices, polluting the "System Audio" picker with
-    // entries like hdmi:, front:, sysdefault:, etc.
-    #[cfg(not(target_os = "linux"))]
+    // macOS only. On Linux this is intentionally disabled: configure_linux_audio()
+    // already provides every useful device (PulseAudio/PipeWire sources and sinks,
+    // or a filtered ALSA fallback). This block would otherwise re-inject all raw
+    // ALSA PCM names as Output devices, polluting the "System Audio" picker with
+    // entries like hdmi:, front:, sysdefault:, etc. On Windows the default host
+    // *is* the WASAPI host that configure_windows_audio() already enumerated, so
+    // this was a second full COM walk per poll that could only re-add duplicates.
+    #[cfg(target_os = "macos")]
     {
         use super::configuration::DeviceType;
 
