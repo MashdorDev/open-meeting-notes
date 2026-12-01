@@ -1355,7 +1355,7 @@ async fn stop_recording_for_session<R: Runtime>(
 }
 
 /// Check if recording is active
-pub async fn is_recording() -> bool {
+pub fn is_recording() -> bool {
     IS_RECORDING.load(Ordering::SeqCst)
 }
 
@@ -1448,8 +1448,14 @@ pub async fn is_recording_paused() -> bool {
 }
 
 /// Get detailed recording state
+///
+/// Synchronous on purpose: the UI polls this every 500 ms while recording, and
+/// tauri runs a sync command on the main thread. An async command drops its
+/// webview handle on a tokio worker, and that handle holds tao's non-atomic
+/// `Rc<EventLoopRunner>` on Windows, so each poll was an off-thread refcount
+/// change. Same for `crate::is_recording`.
 #[tauri::command]
-pub async fn get_recording_state() -> serde_json::Value {
+pub fn get_recording_state() -> serde_json::Value {
     let is_recording = IS_RECORDING.load(Ordering::SeqCst);
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
 

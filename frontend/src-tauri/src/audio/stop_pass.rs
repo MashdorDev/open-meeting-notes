@@ -191,7 +191,7 @@ async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path) -> Result<usize
 /// Stops the pass when a new recording started and needs the CPU for its
 /// live transcript. The user's retranscription cancel flag is not shared.
 async fn stop_if_needed() -> Result<()> {
-    if super::recording_commands::is_recording().await {
+    if super::recording_commands::is_recording() {
         return Err(anyhow!("a new recording started"));
     }
     Ok(())
