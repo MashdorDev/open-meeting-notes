@@ -51,6 +51,15 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>, pool: SqlitePool, meeting_id: String
     });
 }
 
+/// The meeting the stop pass is working on, automatic or on demand, so a
+/// meeting page opened mid-pass can show it. `stop-pass-finished` clears it.
+static RUNNING_MEETING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[tauri::command]
+pub fn api_stop_pass_meeting() -> Option<String> {
+    RUNNING_MEETING.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 async fn run_and_report<R: Runtime>(
     app: &AppHandle<R>,
     pool: &SqlitePool,
@@ -58,7 +67,10 @@ async fn run_and_report<R: Runtime>(
     folder_path: &str,
 ) -> Result<usize> {
     let started = std::time::Instant::now();
+    *RUNNING_MEETING.lock().unwrap_or_else(|p| p.into_inner()) = Some(meeting_id.to_string());
     let result = run(pool, meeting_id, Path::new(folder_path)).await;
+    *RUNNING_MEETING.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    let _ = app.emit("stop-pass-finished", serde_json::json!({ "meeting_id": meeting_id }));
     match &result {
         Ok(0) => info!("Stop pass for {meeting_id}: no line changed"),
         Ok(lines_updated) => {

@@ -13,9 +13,9 @@ import { ConfirmationModal } from '@/components/ConfirmationModel/confirmation-m
 import { useConfig } from '@/contexts/ConfigContext';
 
 
-// Meetings whose on-demand pass is running. The pass outlives this component
-// (switching meetings unmounts it), so the spinner is restored from here.
-const improvingMeetings = new Set<string>();
+// The meeting on screen. Switching meetings remounts this component while an
+// Improve started from it keeps running, so its result toast checks here.
+let shownMeetingId: string | undefined;
 
 interface TranscriptButtonGroupProps {
   transcriptCount: number;
@@ -45,9 +45,30 @@ export function TranscriptButtonGroup({
   const meetingIdRef = useRef(meetingId);
   meetingIdRef.current = meetingId;
 
-  useEffect(() => {
-    setImproving(!!meetingId && improvingMeetings.has(meetingId));
+  // Whether the stop pass (after save, or from Improve) is on this meeting.
+  const checkPass = useCallback(async () => {
+    if (!meetingId) return;
+    try {
+      const running = await invoke<string | null>('api_stop_pass_meeting');
+      if (meetingIdRef.current === meetingId) setImproving(running === meetingId);
+    } catch (error) {
+      console.error('Failed to check the stop pass:', error);
+    }
   }, [meetingId]);
+
+  useEffect(() => {
+    shownMeetingId = meetingId;
+    setImproving(false);
+    // Listening before the first check, so a pass ending in between is seen.
+    const unlisten = listen<{ meeting_id: string }>('stop-pass-finished', (event) => {
+      if (event.payload.meeting_id === meetingId) void checkPass();
+    });
+    void unlisten.then(() => checkPass());
+    return () => {
+      if (shownMeetingId === meetingId) shownMeetingId = undefined;
+      unlisten.then(fn => fn());
+    };
+  }, [meetingId, checkPass]);
 
   const checkLiveText = useCallback(async () => {
     if (!meetingId) return;
@@ -91,24 +112,22 @@ export function TranscriptButtonGroup({
   // from `meeting-transcript-refined`, which the pass emits when it changes any.
   const handleImproveTranscript = useCallback(async () => {
     if (!meetingId) return;
-    improvingMeetings.add(meetingId);
     setImproving(true);
-    let message: () => void;
     try {
       const lines = await invoke<number>('api_improve_transcript', { meetingId });
-      message = () => lines === 0
-        ? toast.info('No line changed')
-        : toast.success(lines === 1 ? 'Improved 1 line' : `Improved ${lines} lines`);
+      if (shownMeetingId === meetingId) {
+        if (lines === 0) {
+          toast.info('No line changed');
+        } else {
+          toast.success(lines === 1 ? 'Improved 1 line' : `Improved ${lines} lines`);
+        }
+      }
     } catch (error) {
-      message = () => toast.error(String(error));
-    } finally {
-      improvingMeetings.delete(meetingId);
+      if (shownMeetingId === meetingId) toast.error(String(error));
     }
-    if (meetingIdRef.current === meetingId) {
-      setImproving(false);
-      message();
-    }
-  }, [meetingId]);
+    // A refusal before the pass started sends no `stop-pass-finished`.
+    await checkPass();
+  }, [meetingId, checkPass]);
 
   const handleRetranscribeComplete = useCallback(async () => {
     // Refetch transcripts to show the updated data
