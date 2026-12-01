@@ -309,18 +309,21 @@ async fn load_model(dir: PathBuf, quantized: bool) -> Result<ParakeetModel> {
 /// the first live version, so running again never loses it.
 async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>) -> Result<usize> {
     let mut tx = pool.begin().await?;
-    let lines: Vec<(String, f64, f64)> = sqlx::query_as(
-        "SELECT id, audio_start_time, audio_end_time FROM transcripts
+    let lines: Vec<(String, f64, f64, Option<String>)> = sqlx::query_as(
+        "SELECT id, audio_start_time, audio_end_time, speaker FROM transcripts
          WHERE meeting_id = ? AND audio_start_time IS NOT NULL AND audio_end_time IS NOT NULL
          ORDER BY audio_start_time, id",
     )
     .bind(meeting_id)
     .fetch_all(&mut *tx)
     .await?;
-    let spans: Vec<(f64, f64)> = lines.iter().map(|(_, start, end)| (*start, *end)).collect();
+    let spans: Vec<Span> = lines
+        .iter()
+        .map(|(_, start, end, source)| Span { start: *start, end: *end, source: source.as_deref() })
+        .collect();
 
     let mut updated = 0;
-    for ((id, _, _), line_words) in lines.iter().zip(assign_words(&spans, words)) {
+    for ((id, ..), line_words) in lines.iter().zip(assign_words(&spans, words)) {
         if line_words.is_empty() {
             continue;
         }
@@ -346,23 +349,35 @@ async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>) 
 
 const TOUCH_SECONDS: f64 = 0.001;
 
-/// Groups words by line, in the order of `spans`. Lines whose spans overlap
-/// another line never get words: the recording is mixed, so a word there
-/// cannot be given to one voice. A word that starts anywhere inside such a
-/// line's span is dropped. Any other word goes to the eligible line whose span holds its
+/// A live line's place on the recording, and which source (`mic` or
+/// `system`) it was heard on.
+struct Span<'a> {
+    start: f64,
+    end: f64,
+    source: Option<&'a str>,
+}
+
+/// Groups words by line, in the order of `spans`. Lines that overlap a line
+/// from the other source never get words: the recording is mixed, so a word
+/// there cannot be given to one voice. A word that starts anywhere inside
+/// such a line's span is dropped. Any other word goes to the eligible line whose span holds its
 /// start, else to the nearest eligible line within MAX_WORD_DISTANCE_SECONDS,
 /// else it is dropped. Words keep their order.
-fn assign_words(spans: &[(f64, f64)], words: Vec<TranscriptWord>) -> Vec<Vec<TranscriptWord>> {
+fn assign_words(spans: &[Span], words: Vec<TranscriptWord>) -> Vec<Vec<TranscriptWord>> {
     // Live segments capped mid-speech sit end to start, and their times are
     // rounded along two different paths, so a touching pair can disagree by a
     // float step. Less than a millisecond of overlap is not two voices at once.
-    let overlaps = |a: (f64, f64), b: (f64, f64)| {
-        (a.0 + TOUCH_SECONDS < b.1 && b.0 + TOUCH_SECONDS < a.1) || a == b
+    // One source's own lines overlap by up to 0.2 s of VAD pre-speech padding;
+    // that is one stream, not two voices.
+    let overlaps = |a: &Span, b: &Span| {
+        a.source != b.source
+            && ((a.start + TOUCH_SECONDS < b.end && b.start + TOUCH_SECONDS < a.end)
+                || (a.start == b.start && a.end == b.end))
     };
     let mut eligible = vec![true; spans.len()];
     for i in 0..spans.len() {
         for j in i + 1..spans.len() {
-            if overlaps(spans[i], spans[j]) {
+            if overlaps(&spans[i], &spans[j]) {
                 eligible[i] = false;
                 eligible[j] = false;
             }
@@ -375,11 +390,11 @@ fn assign_words(spans: &[(f64, f64)], words: Vec<TranscriptWord>) -> Vec<Vec<Tra
         let in_ineligible = spans
             .iter()
             .zip(&eligible)
-            .any(|(&(start, end), &ok)| !ok && start <= t && t <= end);
+            .any(|(span, &ok)| !ok && span.start <= t && t <= span.end);
         if in_ineligible {
             continue;
         }
-        let distance = |&(start, end): &(f64, f64)| (start - t).max(t - end).max(0.0);
+        let distance = |span: &Span| (span.start - t).max(t - span.end).max(0.0);
         let nearest = spans
             .iter()
             .enumerate()
@@ -403,11 +418,15 @@ mod tests {
         TranscriptWord { text: text.into(), start, end: start + 0.2 }
     }
 
+    fn span(start: f64, end: f64, source: &str) -> Span<'_> {
+        Span { start, end, source: Some(source) }
+    }
+
     #[test]
     fn touching_lines_with_rounding_noise_both_get_words() {
         // Two capped live segments: the first line's end was computed as
         // start + len/16000, the second's start through whole milliseconds.
-        let spans = [(10.0, 22.000000000000004), (22.0, 34.0)];
+        let spans = [span(10.0, 22.000000000000004, "mic"), span(22.0, 34.0, "system")];
         let words = vec![word("one", 15.0), word("two", 25.0)];
         let per_line = assign_words(&spans, words);
         assert_eq!(per_line[0].len(), 1);
@@ -415,9 +434,26 @@ mod tests {
     }
 
     #[test]
-    fn lines_that_really_overlap_get_no_words() {
-        let spans = [(10.0, 22.5), (22.0, 34.0)];
+    fn lines_from_both_sources_that_overlap_get_no_words() {
+        let spans = [span(10.0, 22.5, "mic"), span(22.0, 34.0, "system")];
         let per_line = assign_words(&spans, vec![word("one", 15.0), word("two", 25.0)]);
         assert!(per_line.iter().all(|w| w.is_empty()));
+    }
+
+    #[test]
+    fn one_source_overlapping_by_its_vad_padding_still_gets_words() {
+        // Two system lines from a 2026-12-01 meeting: 0.1 s of pre-speech
+        // padding overlap. Each kept its live text and its last word was
+        // written again at the start of the next line.
+        let spans = [
+            span(777.99, 782.02, "system"),
+            span(781.92, 793.49, "system"),
+            span(793.49, 805.44, "system"),
+        ];
+        let words = vec![word("say", 780.0), word("Holy", 793.0), word("land.", 793.3), word("He's", 794.0)];
+        let per_line = assign_words(&spans, words);
+        let texts: Vec<Vec<&str>> =
+            per_line.iter().map(|w| w.iter().map(|w| w.text.as_str()).collect()).collect();
+        assert_eq!(texts, vec![vec!["say"], vec!["Holy", "land."], vec!["He's"]]);
     }
 }
