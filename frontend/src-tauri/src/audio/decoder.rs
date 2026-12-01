@@ -546,14 +546,15 @@ pub fn decode_audio_file_with_progress(
                 if let Some(ref mut buf) = sample_buf {
                     buf.copy_interleaved_ref(decoded);
                     let first = *first_ts.get_or_insert(packet.ts());
-                    let at = time_base.map(|tb| {
-                        let frame = (packet.ts().saturating_sub(first) as u128
+                    let at = time_base.and_then(|tb| {
+                        let frame = packet.ts().saturating_sub(first) as u128
                             * tb.numer as u128
                             * sample_rate as u128
-                            / tb.denom as u128) as usize;
-                        frame * channels as usize
+                            / tb.denom as u128;
+                        usize::try_from(frame * channels as u128).ok()
                     });
-                    place_samples(&mut all_samples, at, buf.samples());
+                    let per_second = sample_rate as usize * channels as usize;
+                    place_samples(&mut all_samples, at, buf.samples(), per_second);
                 }
 
                 // Emit progress updates (every 10%)
@@ -606,39 +607,61 @@ pub fn decode_audio_file_with_progress(
 /// timestamp ticks. Appending every sample put the audio 1.7 s late after
 /// 23 minutes, against the live transcript's clock; overwriting from the
 /// packet's timestamp keeps the file's own timeline. A gap is filled with
-/// silence. Without a timestamp the samples are appended.
-fn place_samples(all_samples: &mut Vec<f32>, at: Option<usize>, samples: &[f32]) {
-    if let Some(at) = at {
-        if at < all_samples.len() {
-            all_samples.truncate(at);
-        } else {
-            all_samples.resize(at, 0.0);
-        }
+/// silence. Samples are appended when there is no timestamp, when it is
+/// within PLACE_SLACK_SECONDS of the end (a coarse container timescale
+/// rounds every packet's time), or when it jumps past MAX_GAP_SECONDS
+/// (a damaged timestamp, not a real gap).
+fn place_samples(all_samples: &mut Vec<f32>, at: Option<usize>, samples: &[f32], per_second: usize) {
+    let slack = (per_second as f64 * PLACE_SLACK_SECONDS) as usize;
+    let max_gap = (per_second as f64 * MAX_GAP_SECONDS) as usize;
+    let len = all_samples.len();
+    match at {
+        Some(at) if at + slack < len => all_samples.truncate(at),
+        Some(at) if at > len + slack && at - len <= max_gap => all_samples.resize(at, 0.0),
+        _ => {}
     }
     all_samples.extend_from_slice(samples);
 }
+
+/// Checkpoint joins are off by about 21 ms; rounding is under 1 ms.
+const PLACE_SLACK_SECONDS: f64 = 0.01;
+const MAX_GAP_SECONDS: f64 = 5.0;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // At 1000 samples a second the slack is 10 samples and the gap cap 5000.
+    const RATE: usize = 1000;
+
     #[test]
     fn packets_overlapping_the_timeline_overwrite_the_earlier_tail() {
-        let mut all = Vec::new();
-        place_samples(&mut all, Some(0), &[1.0; 4]);
-        // A checkpoint join: the next packet starts one tick into the last.
-        place_samples(&mut all, Some(1), &[2.0; 4]);
-        place_samples(&mut all, Some(2), &[3.0; 4]);
-        assert_eq!(all, vec![1.0, 2.0, 3.0, 3.0, 3.0, 3.0]);
+        let mut all = vec![1.0; 100];
+        // A checkpoint join: the next packet starts 50 samples before the end.
+        place_samples(&mut all, Some(50), &[2.0; 100], RATE);
+        assert_eq!(all.len(), 150);
+        assert_eq!((all[49], all[50]), (1.0, 2.0));
     }
 
     #[test]
     fn a_gap_in_the_timeline_is_filled_with_silence() {
-        let mut all = vec![1.0; 2];
-        place_samples(&mut all, Some(4), &[2.0; 2]);
-        assert_eq!(all, vec![1.0, 1.0, 0.0, 0.0, 2.0, 2.0]);
-        place_samples(&mut all, None, &[3.0]);
-        assert_eq!(all.len(), 7);
+        let mut all = vec![1.0; 100];
+        place_samples(&mut all, Some(200), &[2.0; 10], RATE);
+        assert_eq!(all.len(), 210);
+        assert_eq!((all[150], all[200]), (0.0, 2.0));
+    }
+
+    #[test]
+    fn rounding_and_damaged_timestamps_append() {
+        let mut all = vec![1.0; 100];
+        // A coarse timescale puts the packet a few samples off: no clicks.
+        place_samples(&mut all, Some(97), &[2.0; 10], RATE);
+        place_samples(&mut all, Some(113), &[3.0; 10], RATE);
+        assert_eq!(all.len(), 120);
+        // A timestamp a day ahead is damage, not 24 hours of silence.
+        place_samples(&mut all, Some(86_400_000), &[4.0; 10], RATE);
+        place_samples(&mut all, None, &[5.0; 10], RATE);
+        assert_eq!(all.len(), 140);
     }
 
     #[test]
