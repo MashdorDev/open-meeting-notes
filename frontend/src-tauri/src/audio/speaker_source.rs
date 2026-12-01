@@ -42,6 +42,27 @@ const MIN_OVERLAP_MIC_SPEECH_SHARE: f64 = 0.2;
 /// Share of system speech needed for a segment to count as both sides talking.
 const MIN_OVERLAP_SYS_SPEECH_SHARE: f64 = 0.2;
 
+/// A mic quieter than the system channel is still the local user when it is
+/// this many times (12 dB) above the echo the mic carries. The echo level is
+/// measured here, on the mic as compared (after cancellation and loudness
+/// normalization): the median mic/system ratio over recent windows with
+/// computer audio playing, most of which only the far side talks in. Without
+/// this, every reply said while the other side talks went out in the mix,
+/// under the louder voice. On the 2026-12-01 call, echo-only windows measured
+/// a ratio under 0.01 and replies 0.035 to 0.06 against 0.07 to 0.13.
+const ECHO_MARGIN: f64 = 4.0;
+
+/// Floor for that case (about -40 dBFS), below anything said into the mic.
+const MIN_REPLY_MIC_RMS: f64 = 0.01;
+
+/// How far back the echo level is measured. A new output route that cannot
+/// be cancelled takes over the median in about half of this.
+const ECHO_HISTORY_MS: f64 = 30_000.0;
+
+/// Windows with computer audio needed before the echo level is trusted
+/// (6 s at 600 ms each); until then the mic must out-level the system.
+const MIN_ECHO_WINDOWS: usize = 10;
+
 /// Windows and speech intervals older than this behind the newest window are
 /// dropped (about 23 MB of raw audio at 48 kHz). Live VAD segments are capped
 /// well below this (`LIVE_MAX_SEGMENT_MS` in pipeline.rs), so a segment's
@@ -208,7 +229,11 @@ impl SpeakerEnergyTimeline {
         let both_spoke = system_active
             && mic_speech_share >= MIN_OVERLAP_MIC_SPEECH_SHARE
             && sys_speech_share >= MIN_OVERLAP_SYS_SPEECH_SHARE
-            && mic_rms_in_speech >= sys_rms_in_speech
+            && (mic_rms_in_speech >= sys_rms_in_speech
+                || (mic_rms_in_speech >= MIN_REPLY_MIC_RMS
+                    && self.echo_ratio(end_ms).is_some_and(|echo| {
+                        mic_rms_in_speech >= sys_rms_in_speech * echo * ECHO_MARGIN
+                    })))
             && self.covers(start_ms);
         let attribution = if both_spoke {
             Attribution::Split
@@ -220,6 +245,26 @@ impl SpeakerEnergyTimeline {
             Attribution::Single(DeviceType::System)
         };
         (attribution, evidence)
+    }
+
+    /// Median mic/system level over the windows with computer audio in the
+    /// `ECHO_HISTORY_MS` before `end_ms`; None until there are enough.
+    fn echo_ratio(&self, end_ms: f64) -> Option<f64> {
+        let mut ratios: Vec<f64> = self
+            .windows
+            .iter()
+            .filter(|w| w.end_ms <= end_ms + 1.0 && w.end_ms > end_ms - ECHO_HISTORY_MS)
+            .filter_map(|w| {
+                let n = w.mic.len().max(w.sys.len()) as f64;
+                let (mic, sys) = ((w.mic_sum_sq / n).sqrt(), (w.sys_sum_sq / n).sqrt());
+                (sys >= SYSTEM_SILENCE_RMS).then(|| mic / sys)
+            })
+            .collect();
+        if ratios.len() < MIN_ECHO_WINDOWS {
+            return None;
+        }
+        ratios.sort_by(f64::total_cmp);
+        Some(ratios[ratios.len() / 2])
     }
 
     /// True if raw audio from `start_ms` onwards is still kept.
@@ -405,6 +450,49 @@ mod tests {
         let (attribution, evidence) = t.source_for(0.0, 2400.0, None, None);
         assert!(evidence.mic_rms_in_speech > evidence.sys_rms_in_speech);
         assert_eq!(attribution, Attribution::Split);
+    }
+
+    /// 12 s with only the far side talking, at `echo` in the mic, then a
+    /// 2.4 s segment with the mic at `mic` and speech on both channels.
+    fn after_listening(echo: f32, mic: f32) -> Attribution {
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..20 {
+            t.push_window(&tone(echo), &tone(0.12), RATE);
+        }
+        for _ in 0..4 {
+            t.push_window(&tone(mic), &tone(0.12), RATE);
+        }
+        t.add_mic_speech(12_000.0, 13_500.0);
+        t.add_sys_speech(0.0, 14_400.0);
+        label(&t, 12_000.0, 14_400.0)
+    }
+
+    #[test]
+    fn a_reply_over_a_louder_remote_speaker_is_split_when_echo_is_low() {
+        // Seen live: "oh, that sucks" at 0.045 while the other side talks at
+        // 0.12, with the echo cancelled to under 0.001.
+        assert_eq!(after_listening(0.001, 0.045), Attribution::Split);
+    }
+
+    #[test]
+    fn residual_echo_is_not_split() {
+        // Desk speakers, little removed, residue boosted by the normalizer:
+        // the mic carries 0.03 of every remote sentence.
+        assert_eq!(after_listening(0.03, 0.03), SYS);
+        // A real reply at 0.045 is not enough over that much echo either.
+        assert_eq!(after_listening(0.03, 0.045), SYS);
+    }
+
+    #[test]
+    fn a_quiet_mic_needs_an_echo_measurement() {
+        // The first seconds of a recording: no echo history yet.
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..4 {
+            t.push_window(&tone(0.045), &tone(0.12), RATE);
+        }
+        t.add_mic_speech(0.0, 1500.0);
+        t.add_sys_speech(0.0, 2400.0);
+        assert_eq!(label(&t, 0.0, 2400.0), SYS);
     }
 
     #[test]
