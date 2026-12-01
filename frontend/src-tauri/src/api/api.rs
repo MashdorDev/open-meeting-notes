@@ -1056,6 +1056,7 @@ pub async fn api_save_transcript<R: Runtime>(
     meeting_title: String,
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
+    from_recovery: Option<bool>,
     auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
@@ -1065,17 +1066,19 @@ pub async fn api_save_transcript<R: Runtime>(
         auth_token.is_some()
     );
 
-    // A recording folder is saved once. Recovery can offer a meeting again
-    // when its checkpoints outlived the save (2026-12-01: a crashed meeting
-    // already saved came back as a second copy of all 268 lines).
-    if let Some(folder) = &folder_path {
+    // Recovery saves a recording folder at most once: it can offer a meeting
+    // again when its checkpoints outlived the save (2026-12-01: a crashed
+    // meeting already saved came back as a second copy of all 268 lines).
+    // A normal stop always saves: a partial recovered copy of a live
+    // recording must not swallow the full one.
+    if let (Some(folder), Some(true)) = (&folder_path, from_recovery) {
         let existing = meeting_saved_from_folder(state.db_manager.pool(), folder)
             .await
             .map_err(|e| format!("Failed to look up the meeting folder: {}", e))?;
         if let Some(meeting_id) = existing {
             log_info!("Folder already saved as meeting {}; not saving it again", meeting_id);
             return Ok(serde_json::json!({
-                "status": "success",
+                "status": "already_saved",
                 "message": "Meeting was already saved",
                 "meeting_id": meeting_id
             }));

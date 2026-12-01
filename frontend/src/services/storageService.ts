@@ -15,6 +15,7 @@ export interface SaveMeetingRequest {
 }
 
 export interface SaveMeetingResponse {
+  status: 'success' | 'already_saved';
   meeting_id: string;
 }
 
@@ -34,17 +35,22 @@ export class StorageService {
    * @param meetingTitle - Title of the meeting
    * @param transcripts - Array of transcript segments
    * @param folderPath - Optional folder path for audio file
+   * @param fromRecovery - Recovery saves a folder at most once: when the
+   *   folder already has a meeting, that meeting comes back with status
+   *   'already_saved' and nothing is written.
    * @returns Promise with { meeting_id: string }
    */
   async saveMeeting(
     meetingTitle: string,
     transcripts: Transcript[],
-    folderPath: string | null
+    folderPath: string | null,
+    fromRecovery = false
   ): Promise<SaveMeetingResponse> {
     return invoke<SaveMeetingResponse>('api_save_transcript', {
       meetingTitle,
       transcripts,
       folderPath,
+      fromRecovery,
     });
   }
 
