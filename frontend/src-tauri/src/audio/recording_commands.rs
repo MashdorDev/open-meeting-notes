@@ -1294,6 +1294,9 @@ async fn stop_recording_for_session<R: Runtime>(
                 Err(e) => warn!("Failed to save speaker folds: {}", e),
             }
         }
+        if let Some(folder) = &meeting_folder {
+            crate::diarization::voiceprints::remove_live_voices(folder);
+        }
 
         (meeting_folder, meeting_name)
     } else {
@@ -1499,6 +1502,11 @@ pub async fn get_transcript_history() -> Result<Vec<crate::audio::recording_save
     } else {
         Ok(Vec::new()) // No recording active, return empty
     }
+}
+
+/// The folder of the recording in progress, if it has one.
+pub fn current_meeting_folder() -> Option<std::path::PathBuf> {
+    RECORDING_MANAGER.lock().unwrap_or_else(|p| p.into_inner()).as_ref()?.get_meeting_folder()
 }
 
 /// Get meeting name from current recording session
