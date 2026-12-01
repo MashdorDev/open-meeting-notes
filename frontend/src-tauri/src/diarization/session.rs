@@ -403,18 +403,22 @@ impl LiveDiarization {
             .unwrap_or_default()
     }
 
+    /// Call-side labels recognized as the user so far.
+    pub fn own_voice_labels(&self) -> Vec<String> {
+        self.session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|session| session.own_voice_labels())
+            .unwrap_or_default()
+    }
+
     /// Each voice heard, then lets the recording's session go: the speaker
     /// model and the voices stay out of memory until the next recording,
     /// unless that one has already started.
     pub fn finish(&self) -> FinishedSpeakers {
         let voices = self.voiceprints();
-        let own_voice = self
-            .session
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|session| session.own_voice_labels())
-            .unwrap_or_default();
+        let own_voice = self.own_voice_labels();
         if let Some(path) = &self.own_profile_path {
             let _write = super::voiceprints::OWN_VOICE_PROFILE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let saved = super::voiceprints::read_own_voice_profile(path);

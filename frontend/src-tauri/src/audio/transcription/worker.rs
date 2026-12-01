@@ -467,6 +467,35 @@ pub fn start_transcription_task<R: Runtime>(
             }));
         }
 
+        // Keeps the voices on disk while recording, so a meeting recovered
+        // after a crash still gets the fold a clean stop does. The folder is
+        // looked up until it exists, then kept: the stop takes the recording
+        // manager away while the workers still drain, and a task outliving a
+        // timed-out stop must not write into the next meeting's folder.
+        let live_voices_saver = {
+            let diarization = diarization.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(30));
+                tick.tick().await;
+                let mut folder = None;
+                loop {
+                    tick.tick().await;
+                    if folder.is_none() {
+                        folder = crate::audio::recording_commands::current_meeting_folder();
+                    }
+                    let Some(folder) = &folder else { continue };
+                    let voices = diarization.voiceprints();
+                    if voices.is_empty() {
+                        continue;
+                    }
+                    let live = crate::diarization::voiceprints::LiveVoices { voices, own_voice: diarization.own_voice_labels() };
+                    if let Err(e) = crate::diarization::voiceprints::write_live_voices(folder, &live) {
+                        warn!("Failed to keep the voices heard so far: {}", e);
+                    }
+                }
+            })
+        };
+
         let mut receiver = transcription_receiver;
         while let Some(chunk) = receiver.recv().await {
             chunks_queued.fetch_add(1, Ordering::SeqCst);
@@ -488,6 +517,9 @@ pub fn start_transcription_task<R: Runtime>(
                 error!("Transcription worker panicked");
             }
         }
+        // Its writes are synchronous, so the abort never cuts one short; the
+        // stop then saves the final voices and deletes the live file.
+        live_voices_saver.abort();
 
         const MAX_VERIFICATION_ATTEMPTS: u32 = 10;
         for _ in 0..MAX_VERIFICATION_ATTEMPTS {

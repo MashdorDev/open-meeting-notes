@@ -990,6 +990,9 @@ async fn stop_recording_for_session<R: Runtime>(
 
     let mut voiceprints = Vec::new();
     let mut own_voice = Vec::new();
+    // False on a timeout or a failed task: the voices then exist only in
+    // the live file, which is folded below instead of deleted.
+    let mut speakers_returned = false;
     if let Some(task_handle) = transcription_task {
         info!("⏳ Waiting for ALL transcription chunks to be processed (no timeout - preserving every chunk)");
 
@@ -1025,6 +1028,7 @@ async fn stop_recording_for_session<R: Runtime>(
                 info!("✅ ALL transcription chunks processed successfully - no data lost");
                 voiceprints = speakers.voices;
                 own_voice = speakers.own_voice;
+                speakers_returned = true;
             }
             Ok(Err(e)) => {
                 warn!("⚠️ Transcription task completed with error: {:?}", e);
@@ -1294,6 +1298,16 @@ async fn stop_recording_for_session<R: Runtime>(
                 Err(e) => warn!("Failed to save speaker folds: {}", e),
             }
         }
+        if let Some(folder) = &meeting_folder {
+            if speakers_returned {
+                crate::diarization::voiceprints::remove_live_voices(folder);
+            } else {
+                match crate::diarization::voiceprints::finish_live_voices(folder) {
+                    Ok(folded) => info!("Saved the voices kept while recording and folded {} one-line voices", folded),
+                    Err(e) => warn!("Failed to save the voices kept while recording: {}", e),
+                }
+            }
+        }
 
         (meeting_folder, meeting_name)
     } else {
@@ -1505,6 +1519,11 @@ pub async fn get_transcript_history() -> Result<Vec<crate::audio::recording_save
     } else {
         Ok(Vec::new()) // No recording active, return empty
     }
+}
+
+/// The folder of the recording in progress, if it has one.
+pub fn current_meeting_folder() -> Option<std::path::PathBuf> {
+    RECORDING_MANAGER.lock().unwrap_or_else(|p| p.into_inner()).as_ref()?.get_meeting_folder()
 }
 
 /// Get meeting name from current recording session

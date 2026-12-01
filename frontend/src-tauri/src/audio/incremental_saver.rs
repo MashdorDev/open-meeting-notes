@@ -246,6 +246,14 @@ pub async fn recover_audio_from_checkpoints(
     let folder_path = PathBuf::from(&meeting_folder);
     let checkpoints_dir = folder_path.join(".checkpoints");
 
+    // Before the audio, which can be missing: the transcript save that
+    // follows reads the folds this writes, as after a clean stop.
+    match crate::diarization::voiceprints::finish_live_voices(&folder_path) {
+        Ok(0) => {}
+        Ok(folded) => info!("Recovered the meeting's voices and folded {} one-line voices", folded),
+        Err(e) => warn!("Failed to recover the meeting's voices: {}", e),
+    }
+
     // Check if checkpoints directory exists
     if !checkpoints_dir.exists() {
         info!("No checkpoints directory found");

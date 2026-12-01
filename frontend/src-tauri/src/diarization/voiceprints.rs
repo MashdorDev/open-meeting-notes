@@ -338,9 +338,96 @@ pub fn read_voiceprints(folder: &Path) -> std::io::Result<Vec<Voiceprint>> {
     }
 }
 
+/// The voices of a recording still running, rewritten every 30 s. A clean
+/// stop deletes it. When the app dies mid-meeting, recovery turns it into
+/// the files a clean stop writes, so the one-line voices still fold away
+/// (a crash on 2026-11-30 left 9 labels for 3 people on the call).
+pub const LIVE_VOICES_FILE: &str = "speakers-live.json";
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveVoices {
+    pub voices: Vec<Voiceprint>,
+    /// Call-side labels recognized as the user so far.
+    pub own_voice: Vec<String>,
+}
+
+pub fn write_live_voices(folder: &Path, live: &LiveVoices) -> std::io::Result<()> {
+    let temp = folder.join(format!(".{}.tmp", LIVE_VOICES_FILE));
+    std::fs::write(&temp, serde_json::to_vec(live)?)?;
+    std::fs::rename(&temp, folder.join(LIVE_VOICES_FILE))
+}
+
+pub fn remove_live_voices(folder: &Path) {
+    let _ = std::fs::remove_file(folder.join(LIVE_VOICES_FILE));
+}
+
+/// For a meeting recovered after a crash: folds and saves the voices kept
+/// while it was recording, as `stop_recording` does, and returns how many
+/// voices were folded. Nothing happens without a live file, or when a clean
+/// stop already saved the voices.
+pub fn finish_live_voices(folder: &Path) -> std::io::Result<usize> {
+    let live: LiveVoices = match std::fs::read(folder.join(LIVE_VOICES_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    if folder.join(VOICEPRINTS_FILE).exists() {
+        remove_live_voices(folder);
+        return Ok(0);
+    }
+    let (kept, folds) = fold_single_line_voices(live.voices);
+    let kept: Vec<_> = kept.into_iter().filter(|v| !live.own_voice.contains(&v.label)).collect();
+    if !live.own_voice.is_empty() {
+        write_own_voice(folder, &live.own_voice)?;
+    }
+    if !kept.is_empty() {
+        write_voiceprints(folder, &kept)?;
+    }
+    if !folds.is_empty() {
+        write_folds(folder, &folds)?;
+    }
+    remove_live_voices(folder);
+    Ok(folds.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_folds_the_voices_saved_while_recording() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(finish_live_voices(folder.path()).unwrap(), 0);
+        let live = LiveVoices {
+            voices: vec![
+                voice("Speaker 1", 40, vec![1.0, 0.0]),
+                voice("Speaker 2", 1, vec![0.9, 0.44]),
+                voice("Speaker 3", 25, vec![0.0, 1.0]),
+                voice("Speaker 4", 12, vec![0.6, 0.8]),
+            ],
+            own_voice: vec!["Speaker 4".into()],
+        };
+        write_live_voices(folder.path(), &live).unwrap();
+        assert_eq!(finish_live_voices(folder.path()).unwrap(), 1);
+        let kept = read_voiceprints(folder.path()).unwrap();
+        assert_eq!(kept.iter().map(|v| v.label.as_str()).collect::<Vec<_>>(), ["Speaker 1", "Speaker 3"]);
+        assert_eq!(read_folds(folder.path()), HashMap::from([("Speaker 2".to_string(), Some("Speaker 1".to_string()))]));
+        assert_eq!(read_own_voice(folder.path()), vec!["Speaker 4".to_string()]);
+        assert!(!folder.path().join(LIVE_VOICES_FILE).exists());
+    }
+
+    #[test]
+    fn recovery_leaves_the_voices_of_a_clean_stop_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let saved = vec![voice("Speaker 1", 40, vec![1.0, 0.0])];
+        write_voiceprints(folder.path(), &saved).unwrap();
+        let live = LiveVoices { voices: vec![voice("Speaker 1", 3, vec![1.0, 0.0]), voice("Speaker 2", 1, vec![0.0, 1.0])], own_voice: vec![] };
+        write_live_voices(folder.path(), &live).unwrap();
+        assert_eq!(finish_live_voices(folder.path()).unwrap(), 0);
+        assert_eq!(read_voiceprints(folder.path()).unwrap(), saved);
+        assert!(read_folds(folder.path()).is_empty());
+        assert!(!folder.path().join(LIVE_VOICES_FILE).exists());
+    }
 
     #[test]
     fn round_trips_through_the_meeting_folder() {
