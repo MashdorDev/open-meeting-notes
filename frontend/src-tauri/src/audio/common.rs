@@ -20,7 +20,7 @@ pub(crate) async fn acquire_engine_lifecycle_lock() -> OwnedMutexGuard<()> {
 pub(crate) async fn unload_engine_after_batch(use_parakeet: bool) {
     let _engine_lifecycle_guard = acquire_engine_lifecycle_lock().await;
 
-    if crate::audio::recording_commands::is_recording().await {
+    if crate::audio::recording_commands::is_recording() {
         log::info!("Skipping model unload after batch: recording in progress");
         return;
     }

@@ -57,7 +57,7 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     focus_main_window(app);
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        if crate::is_recording().await {
+        if crate::is_recording() {
             // Immediately show stopping state
             set_tray_state(&app_clone, RecordingState::Stopping);
 
@@ -126,7 +126,7 @@ fn start_recording_via_home<R: Runtime>(app: &AppHandle<R>) {
 /// Stops the recording the same way the tray does (call detection's Stop,
 /// after it checked the recording is the one for that call).
 pub(crate) async fn stop_recording_from_detection<R: Runtime>(app: AppHandle<R>) {
-    if crate::is_recording().await {
+    if crate::is_recording() {
         toggle_recording_handler(&app);
     }
 }
@@ -261,7 +261,7 @@ pub fn set_tray_state<R: Runtime>(app: &AppHandle<R>, state: RecordingState) {
 
 async fn get_current_recording_state() -> RecordingState {
     // Check if currently recording
-    let is_recording = crate::audio::recording_commands::is_recording().await;
+    let is_recording = crate::audio::recording_commands::is_recording();
     log::info!(
         "Tray: get_current_recording_state - is_recording: {}",
         is_recording

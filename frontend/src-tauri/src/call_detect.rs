@@ -334,7 +334,7 @@ pub fn mark_recording_for_call(key: String) {
 /// call, never one started by hand.
 #[tauri::command]
 pub async fn stop_recording_for_call<R: Runtime>(app: AppHandle<R>, key: String) -> bool {
-    if !crate::is_recording().await || recording_for_call().as_deref() != Some(key.as_str()) {
+    if !crate::is_recording() || recording_for_call().as_deref() != Some(key.as_str()) {
         info!("Call detection: Stop for {} refused, the running recording isn't that call's", key);
         return false;
     }
@@ -368,7 +368,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
             // call ended.
             let present: HashSet<&'static str> = users.iter().filter_map(|id| classify(id)).map(|a| a.key).collect();
             let (started, ended) = tracker.poll(&present);
-            let recording = crate::is_recording().await;
+            let recording = crate::is_recording();
             // Claim a pending mark as soon as its recording starts. Checking
             // only when the call ends would find the 20 s wait long over.
             let call_recording = if recording { recording_for_call() } else { None };

@@ -278,7 +278,7 @@ async fn start_recording<R: Runtime>(
         meeting_name.is_some()
     );
 
-    if is_recording().await {
+    if is_recording() {
         return Err("Recording already in progress".to_string());
     }
 
@@ -386,8 +386,8 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
 }
 
 #[tauri::command]
-async fn is_recording() -> bool {
-    audio::recording_commands::is_recording().await
+fn is_recording() -> bool {
+    audio::recording_commands::is_recording()
 }
 
 #[tauri::command]
