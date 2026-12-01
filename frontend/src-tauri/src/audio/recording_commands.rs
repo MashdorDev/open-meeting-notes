@@ -1457,7 +1457,7 @@ pub async fn is_recording_paused() -> bool {
 #[tauri::command]
 pub fn get_recording_state() -> serde_json::Value {
     let is_recording = IS_RECORDING.load(Ordering::SeqCst);
-    let manager_guard = RECORDING_MANAGER.lock().unwrap();
+    let manager_guard = RECORDING_MANAGER.lock().unwrap_or_else(|p| p.into_inner()); // main thread: a panic here would end the app
 
     if let Some(manager) = manager_guard.as_ref() {
         serde_json::json!({
