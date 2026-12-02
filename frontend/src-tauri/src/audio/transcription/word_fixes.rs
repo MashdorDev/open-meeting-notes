@@ -72,6 +72,9 @@ fn split(word: &str) -> (&str, &str, &str) {
     let start = word.find(|c: char| c.is_alphanumeric()).unwrap_or(word.len());
     let end = word.rfind(|c: char| c.is_alphanumeric()).map_or(start, |i| i + word[i..].chars().next().map_or(1, char::len_utf8));
     let mut core = &word[start..end];
+    if is_contraction(core) {
+        return (&word[..start], core, &word[end..]);
+    }
     for suffix in ["'s", "\u{2019}s", "'S", "\u{2019}S"] {
         if core.len() > suffix.len() && core.ends_with(suffix) {
             core = &core[..core.len() - suffix.len()];
@@ -79,6 +82,14 @@ fn split(word: &str) -> (&str, &str, &str) {
         }
     }
     (&word[..start], core, &word[start + core.len()..])
+}
+
+/// "Let's", "it's": an "'s" that is "us" or "is", not a possessive, so a
+/// fix for "let" leaves "Let's" alone.
+fn is_contraction(core: &str) -> bool {
+    const WORDS: [&str; 11] = ["let", "it", "that", "he", "she", "what", "there", "here", "who", "where", "how"];
+    let lower = core.to_lowercase().replace('\u{2019}', "'");
+    lower.strip_suffix("'s").is_some_and(|w| WORDS.contains(&w))
 }
 
 /// A word without case, punctuation or possessive, for matching.
@@ -210,5 +221,13 @@ mod tests {
         let fixes = [fix("lost drive", "Lost Tribe"), fix("Noah", "Noa")];
         assert!(apply("", &words("we lost driveway Noahs"), &fixes).is_none());
         assert!(apply("anything", &[], &[]).is_none());
+    }
+
+    #[test]
+    fn a_contraction_is_not_a_possessive() {
+        let fixes = [fix("let", "Lett"), fix("it", "IT")];
+        assert!(apply("", &words("Let's go, it\u{2019}s fine"), &fixes).is_none());
+        let (text, _) = apply("", &words("let it be"), &fixes).unwrap();
+        assert_eq!(text, "Lett IT be");
     }
 }
