@@ -16,6 +16,9 @@ const MAX_PUSH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PUSH_CHANGES: usize = 5000;
 const DEFAULT_PULL_LIMIT: i64 = 500;
 const MAX_PULL_LIMIT: i64 = 2000;
+/// A change stamped further ahead than this would win every later conflict
+/// for its record (a bad clock, or microseconds sent as milliseconds).
+const MAX_CLOCK_AHEAD_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Clone)]
 struct Device(String);
@@ -82,14 +85,22 @@ async fn push(
     if let Some(bad) = request.changes.iter().find(|c| !KINDS.contains(&c.kind.as_str()) || c.id.is_empty()) {
         return (StatusCode::BAD_REQUEST, format!("unknown kind or empty id: {} {:?}", bad.kind, bad.id)).into_response();
     }
+    let latest = crate::now_ms() + MAX_CLOCK_AHEAD_MS;
+    if let Some(bad) = request.changes.iter().find(|c| c.updated_at > latest) {
+        return (StatusCode::BAD_REQUEST, format!("{} {} is stamped in the future; check this machine's clock", bad.kind, bad.id))
+            .into_response();
+    }
+    let outcomes = match store::apply_all(&pool, &request.changes, &device).await {
+        Ok(outcomes) => outcomes,
+        Err(e) => return internal(e),
+    };
     let mut response = PushResponse { accepted: Vec::new(), rejected: Vec::new() };
-    for change in &request.changes {
-        match store::apply(&pool, change, &device).await {
-            Ok(Outcome::Accepted(seq)) => {
+    for (change, outcome) in request.changes.iter().zip(outcomes) {
+        match outcome {
+            Outcome::Accepted(seq) => {
                 response.accepted.push(Accepted { kind: change.kind.clone(), id: change.id.clone(), seq })
             }
-            Ok(Outcome::Rejected(current)) => response.rejected.push(current),
-            Err(e) => return internal(e),
+            Outcome::Rejected(current) => response.rejected.push(current),
         }
     }
     log::info!("{device}: pushed {}, accepted {}", request.changes.len(), response.accepted.len());
@@ -231,5 +242,8 @@ mod tests {
         assert_eq!(call(&s.router, "GET", "/health", None, None).await.0, StatusCode::OK);
         let bad = json!({ "changes": [{ "kind": "settings", "id": "1", "body": {}, "updated_at": 1 }] });
         assert_eq!(call(&s.router, "POST", "/push", Some(&s.laptop), Some(bad)).await.0, StatusCode::BAD_REQUEST);
+        // Microseconds sent as milliseconds: year 58000.
+        let future = json!({ "changes": [change("meeting-1", "x", crate::now_ms() * 1000)] });
+        assert_eq!(call(&s.router, "POST", "/push", Some(&s.laptop), Some(future)).await.0, StatusCode::BAD_REQUEST);
     }
 }

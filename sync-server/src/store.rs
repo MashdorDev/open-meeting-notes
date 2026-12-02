@@ -99,15 +99,25 @@ pub enum Outcome {
     Rejected(Record),
 }
 
-/// Stores a change unless the server already has a newer one: the last edit
-/// wins, and on the same millisecond the larger device name, so every
+/// Stores a push's changes in one transaction (one disk sync, and all or
+/// nothing), each unless the server already has a newer version: the last
+/// edit wins, and on the same millisecond the larger device name, so every
 /// machine settles on the same version.
-pub async fn apply(pool: &SqlitePool, change: &Change, device: &str) -> Result<Outcome> {
+pub async fn apply_all(pool: &SqlitePool, changes: &[Change], device: &str) -> Result<Vec<Outcome>> {
     // seq is the next number after the largest: two pushes at once must not
     // read the same one. One server process, so a lock here is enough.
     static WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _write = WRITE.lock().await;
     let mut tx = pool.begin().await?;
+    let mut outcomes = Vec::with_capacity(changes.len());
+    for change in changes {
+        outcomes.push(apply(&mut tx, change, device).await?);
+    }
+    tx.commit().await?;
+    Ok(outcomes)
+}
+
+async fn apply(tx: &mut sqlx::SqliteConnection, change: &Change, device: &str) -> Result<Outcome> {
     let current: Option<(String, i64, bool, String, i64)> =
         sqlx::query_as("SELECT body, updated_at, deleted, device, seq FROM records WHERE kind = ? AND id = ?")
             .bind(&change.kind)
@@ -144,7 +154,6 @@ pub async fn apply(pool: &SqlitePool, change: &Change, device: &str) -> Result<O
     .bind(seq)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(Outcome::Accepted(seq))
 }
 

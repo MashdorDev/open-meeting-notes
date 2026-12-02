@@ -19,6 +19,23 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Ctrl-C, or SIGTERM from `docker stop`: as PID 1 in a container the
+/// process gets no default handler, and pushes in flight should finish.
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+    log::info!("omn-sync stopping");
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -30,7 +47,7 @@ async fn main() -> Result<()> {
             let addr = std::env::var("OMN_SYNC_ADDR").unwrap_or_else(|_| "0.0.0.0:8787".into());
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             log::info!("omn-sync listening on {addr}, data in {}", data.display());
-            axum::serve(listener, api::router(pool)).await?;
+            axum::serve(listener, api::router(pool)).with_graceful_shutdown(shutdown()).await?;
         }
         ["token", "add", name] => println!("{}", store::add_device(&pool, name, now_ms()).await?),
         ["token", "list"] => {
