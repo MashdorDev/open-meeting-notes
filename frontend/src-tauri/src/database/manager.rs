@@ -40,6 +40,7 @@ impl DatabaseManager {
         ensure_transcripts_column(&pool, "live_text", "TEXT").await?;
         ensure_transcripts_column(&pool, "live_words", "TEXT").await?;
         ensure_voice_samples_table(&pool).await?;
+        crate::sync::ensure_tables(&pool).await?;
 
         Ok(DatabaseManager { pool })
     }

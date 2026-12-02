@@ -396,7 +396,8 @@ pub(crate) async fn recent_meetings(pool: &sqlx::SqlitePool, limit: u32) -> Resu
     let rows: Vec<(String, String, crate::database::models::DateTimeUtc, Option<f64>)> = sqlx::query_as(
         "SELECT m.id, m.title, m.created_at,
                 (SELECT MAX(t.audio_end_time) FROM transcripts t WHERE t.meeting_id = m.id)
-         FROM meetings m ORDER BY m.created_at DESC LIMIT ?",
+         FROM meetings m WHERE m.id NOT IN (SELECT meeting_id FROM sync_trash)
+         ORDER BY m.created_at DESC LIMIT ?",
     )
     .bind(limit)
     .fetch_all(pool)
@@ -1380,7 +1381,8 @@ pub async fn get_speaker_accuracy(
     state: tauri::State<'_, AppState>,
 ) -> Result<crate::diarization::accuracy::SpeakerAccuracy, String> {
     let rows: Vec<(String, Option<String>, Option<String>, Option<f64>)> = sqlx::query_as(
-        "SELECT meeting_id, speaker_label, speaker_name, duration FROM transcripts WHERE speaker_name IS NOT NULL",
+        "SELECT meeting_id, speaker_label, speaker_name, duration FROM transcripts
+         WHERE speaker_name IS NOT NULL AND meeting_id NOT IN (SELECT meeting_id FROM sync_trash)",
     )
     .fetch_all(state.db_manager.pool())
     .await
@@ -2037,6 +2039,7 @@ mod tests {
         let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         sqlx::query("CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, folder_path TEXT)").execute(&pool).await.unwrap();
         sqlx::query("CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, audio_start_time REAL, audio_end_time REAL, speaker_name TEXT)").execute(&pool).await.unwrap();
+        crate::sync::ensure_tables(&pool).await.unwrap();
         // "c" was written by the old Python backend: space, no zone.
         for (id, title, at) in [("a", "Older", "2026-11-25T10:00:00Z"), ("b", "Newer", "2026-11-26T10:00:00Z"), ("c", "Empty", "2026-11-24 10:00:00")] {
             sqlx::query("INSERT INTO meetings (id, title, created_at) VALUES (?, ?, ?)").bind(id).bind(title).bind(at).execute(&pool).await.unwrap();

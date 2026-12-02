@@ -98,7 +98,7 @@ impl TranscriptsRepository {
             "SELECT m.id, m.title, t.transcript, t.timestamp
              FROM meetings m
              JOIN transcripts t ON m.id = t.meeting_id
-             WHERE LOWER(t.transcript) LIKE ?",
+             WHERE LOWER(t.transcript) LIKE ? AND m.id NOT IN (SELECT meeting_id FROM sync_trash)",
         )
         .bind(&search_query)
         .fetch_all(pool)
