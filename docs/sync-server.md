@@ -8,7 +8,8 @@ does no transcription and needs no GPU.
 ## Decisions (Dor, 2026-12-01)
 
 - Hosted on dorserver (Unraid, Docker). Data on the array under
-  `/mnt/user/appdata/omn-sync` (816 GB free); the box has about 3 GB of RAM to
+  `/mnt/disk1/appdata/omn-sync` (816 GB free; the disk path, not
+  `/mnt/user`, whose FUSE layer breaks SQLite's shared-memory locking); the box has about 3 GB of RAM to
   spare, so the server is one small Rust binary with SQLite.
 - Reachable publicly through the existing Cloudflare tunnel, at a dorzairi.com
   hostname. Each device signs in with its own token.
@@ -58,6 +59,17 @@ API (all under bearer-token auth):
 - `GET /files/<sha256>` with `Range` support.
 - Device tokens are created and revoked with a command run in the container
   (`omn-sync token add <device name>`). The server stores only their hashes.
+
+### Running it
+
+```sh
+cd sync-server
+cargo test
+docker build -t omn-sync .
+docker run -d --name omn-sync --restart unless-stopped \
+  -v /mnt/disk1/appdata/omn-sync:/data -p 8787:8787 omn-sync
+docker exec omn-sync omn-sync token add laptop   # prints the token once
+```
 
 ## App
 
