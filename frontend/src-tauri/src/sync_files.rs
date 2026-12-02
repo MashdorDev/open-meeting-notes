@@ -123,22 +123,33 @@ pub(crate) async fn upload(
     files: &[(String, String, String)],
 ) -> anyhow::Result<Vec<(String, String)>> {
     let mut unsent = Vec::new();
+    let mut stores_files = true;
     for (meeting_id, name, sha) in files {
         bail_if_recording()?;
-        if let Err(e) = upload_one(pool, config, meeting_id, name, sha).await {
-            bail_if_recording()?;
-            warn!("Sync: {name} of {meeting_id} not sent this time: {e:#}");
-            unsent.push((meeting_id.clone(), name.clone()));
+        let sent = if stores_files { upload_one(pool, config, meeting_id, name, sha).await } else { Ok(false) };
+        match sent {
+            Ok(true) => continue,
+            Ok(false) => stores_files = false,
+            Err(e) => {
+                bail_if_recording()?;
+                warn!("Sync: {name} of {meeting_id} not sent this time: {e:#}");
+            }
         }
+        unsent.push((meeting_id.clone(), name.clone()));
+    }
+    if !stores_files {
+        warn!("Sync: the server does not store files; {} wait for one that does", unsent.len());
     }
     Ok(unsent)
 }
 
-async fn upload_one(pool: &SqlitePool, config: &SyncConfig, meeting_id: &str, name: &str, sha: &str) -> anyhow::Result<()> {
+/// False when the server has no file store (an older server answers 404
+/// or 405 to a part), so the other files need not be tried.
+async fn upload_one(pool: &SqlitePool, config: &SyncConfig, meeting_id: &str, name: &str, sha: &str) -> anyhow::Result<bool> {
     let url = format!("{}/files/{sha}", config.server_url);
     let have = client().head(&url).bearer_auth(&config.token).send().await?.status();
     if have.is_success() {
-        return Ok(());
+        return Ok(true);
     }
     if have != reqwest::StatusCode::NOT_FOUND {
         anyhow::bail!("the server answered {have}");
@@ -162,6 +173,9 @@ async fn upload_one(pool: &SqlitePool, config: &SyncConfig, meeting_id: &str, na
         }
         let last = part.len() < PART;
         let response = client.put(format!("{url}/parts/{parts}")).bearer_auth(&config.token).body(part).send().await?;
+        if matches!(response.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED) {
+            return Ok(false);
+        }
         if !response.status().is_success() {
             anyhow::bail!("the server answered {} for part {parts}", response.status());
         }
@@ -180,7 +194,7 @@ async fn upload_one(pool: &SqlitePool, config: &SyncConfig, meeting_id: &str, na
         // 422: the file changed while it was read. The next scan sees it.
         anyhow::bail!("the server answered {}: {}", response.status(), response.text().await.unwrap_or_default());
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Fetches every listed file that is not here yet. A meeting pulled from
@@ -197,8 +211,19 @@ pub(crate) async fn download(pool: &SqlitePool, config: &SyncConfig, recordings:
     let mut arrived = 0;
     for (meeting_id, name, sha, folder, title) in wanted {
         bail_if_recording()?;
-        let Some(folder) = meeting_folder(pool, recordings, &meeting_id, folder, &title).await? else {
+        // The name and hash become a path here: take only what this app
+        // writes, never "../" from a bad server or a stolen token.
+        if !FILES.contains(&name.as_str()) || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            warn!("Sync: skipped a file record for {meeting_id} with a bad name or hash");
             continue;
+        }
+        let folder = match meeting_folder(pool, recordings, &meeting_id, folder, &title).await {
+            Ok(Some(folder)) => folder,
+            Ok(None) => continue,
+            Err(e) => {
+                warn!("Sync: no folder for {meeting_id} this time: {e:#}");
+                continue;
+            }
         };
         match download_one(pool, config, &folder, &meeting_id, &name, &sha).await {
             Ok(true) => arrived += 1,
@@ -230,7 +255,9 @@ async fn meeting_folder(
         return Ok(Some(folder));
     }
     let short = meeting_id.trim_start_matches("meeting-").chars().take(8).collect::<String>();
-    let folder = recordings.join(format!("{}_{short}", crate::audio::audio_processing::sanitize_filename(title)));
+    // Folder names are capped at 255 bytes, and a Hebrew letter is two.
+    let title: String = crate::audio::audio_processing::sanitize_filename(title).chars().take(80).collect();
+    let folder = recordings.join(format!("{}_{short}", title.trim_end()));
     tokio::fs::create_dir_all(&folder).await?;
     sqlx::query("UPDATE meetings SET folder_path = ? WHERE id = ?")
         .bind(folder.to_string_lossy().to_string())
@@ -250,7 +277,7 @@ async fn download_one(
 ) -> anyhow::Result<bool> {
     // Named after the hash, so a piece of another version is never
     // carried on.
-    let partial = folder.join(format!("{name}.{}.download", &sha[..sha.len().min(12)]));
+    let partial = folder.join(format!("{name}.{}.download", &sha[..12]));
     let have = tokio::fs::metadata(&partial).await.map_or(0, |m| m.len());
     let mut request = transfer_client()?.get(format!("{}/files/{sha}", config.server_url)).bearer_auth(&config.token);
     if have > 0 {
@@ -356,6 +383,20 @@ mod tests {
         sqlx::query("INSERT INTO sync_files VALUES ('m1', 'speakers.json', 'newer', 5, NULL)").execute(&pool).await.unwrap();
         scan(&pool).await.unwrap();
         assert_eq!(listed(&pool).await, [("speakers.json".to_string(), "newer".to_string(), None)]);
+    }
+
+    #[tokio::test]
+    async fn a_file_record_naming_a_path_outside_the_folder_is_not_fetched() {
+        let (pool, dir) = setup().await;
+        let sha = "a".repeat(64);
+        for name in ["../escape.bat", "C:/Windows/x.bat", "notes.txt"] {
+            sqlx::query("INSERT INTO sync_files VALUES ('m1', ?, ?, 1, NULL)").bind(name).bind(&sha).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO sync_files VALUES ('m1', 'audio.mp4', '../../x', 1, NULL)").execute(&pool).await.unwrap();
+        // Unreachable: anything that got past the check would fail here.
+        let config = SyncConfig { server_url: "http://127.0.0.1:9".into(), token: "t".into() };
+        assert_eq!(download(&pool, &config, dir.path()).await.unwrap(), 0);
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
     }
 
     #[tokio::test]

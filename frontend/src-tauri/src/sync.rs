@@ -16,6 +16,8 @@ use tauri_plugin_store::StoreExt;
 
 const STORE_FILE: &str = "sync.json";
 const PUSH_BATCH: usize = 1000;
+/// File records per push, each waiting on its upload.
+const FILE_BATCH: usize = 20;
 const PULL_PAGE: usize = 1000;
 const INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -285,9 +287,12 @@ struct PullResponse {
 /// Returns how many records were sent, and how many refused ones were
 /// replaced here by the server's newer version.
 async fn push(pool: &SqlitePool, config: &SyncConfig) -> anyhow::Result<(usize, usize)> {
-    let changes = changed_records(pool, now_ms()).await?;
+    // Records first: file batches wait on uploads, which can take hours on
+    // a slow line, and are small so records go as their files land.
+    let (files, records): (Vec<_>, Vec<_>) =
+        changed_records(pool, now_ms()).await?.into_iter().partition(|(c, _)| c.kind == "file");
     let (mut pushed, mut replaced) = (0, 0);
-    for batch in changes.chunks(PUSH_BATCH) {
+    for batch in records.chunks(PUSH_BATCH).chain(files.chunks(FILE_BATCH)) {
         bail_if_recording()?;
         let files: Vec<(String, String, String)> = batch
             .iter()
