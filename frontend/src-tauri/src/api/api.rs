@@ -1514,15 +1514,23 @@ pub async fn dismiss_speaker_guess(
         .iter_mut()
         .find(|v| v.label == speaker_label)
         .ok_or_else(|| format!("No voice {} in this meeting", speaker_label))?;
-    // Reject the guess Dor was shown, in the order `shown_guess` offers them.
-    if voice.caption_name.is_some() && voice.caption_dismissed != voice.caption_name {
-        voice.caption_dismissed = voice.caption_name.clone();
-    } else if voice.name.is_some() && !voice.dismissed {
-        voice.dismissed = true;
-    } else {
-        voice.heard_dismissed = voice.heard_name.clone();
-    }
+    reject_shown_guess(voice);
     write_voiceprints(&folder, &voices).map_err(|e| format!("Voices not saved: {}", e))
+}
+
+/// Rejects the name Dor was shown, wherever it came from: captions, voice
+/// match and heard name often agree, and one "not this person" covers all.
+fn reject_shown_guess(voice: &mut crate::diarization::voiceprints::Voiceprint) {
+    let Some(shown) = shown_guess(voice.clone(), GuessUse::Shown) else { return };
+    if voice.caption_name.as_ref() == Some(&shown) {
+        voice.caption_dismissed = Some(shown.clone());
+    }
+    if voice.name.as_ref() == Some(&shown) {
+        voice.dismissed = true;
+    }
+    if voice.heard_name.as_ref() == Some(&shown) {
+        voice.heard_dismissed = Some(shown);
+    }
 }
 
 /// Gives the guessed name to the lines of each listed voice (the ones Dor
@@ -2096,6 +2104,11 @@ mod tests {
         };
         assert_eq!(shown_guess(v(Some("Gus"), None), GuessUse::Shown).as_deref(), Some("Gus"));
         assert_eq!(shown_guess(v(Some("Gus"), Some("Gus")), GuessUse::Shown).as_deref(), Some("Dan"));
+        // Rejecting a name the voice match also gives hides both.
+        let mut same = v(Some("Dan"), None);
+        reject_shown_guess(&mut same);
+        assert!(same.dismissed);
+        assert_eq!(shown_guess(same, GuessUse::Shown), None);
         // The accuracy score still measures the voice match alone.
         assert_eq!(shown_guess(v(Some("Gus"), None), GuessUse::ForAccuracy).as_deref(), Some("Dan"));
     }
