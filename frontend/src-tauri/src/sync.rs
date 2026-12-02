@@ -16,6 +16,8 @@ use tauri_plugin_store::StoreExt;
 
 const STORE_FILE: &str = "sync.json";
 const PUSH_BATCH: usize = 1000;
+/// File records per push, each waiting on its upload.
+const FILE_BATCH: usize = 20;
 const PULL_PAGE: usize = 1000;
 const INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -28,13 +30,14 @@ type Table = (&'static str, &'static str, &'static [&'static str], &'static [&'s
 
 /// What syncs, parents first: a pulled line needs its meeting. Settings
 /// tables hold API keys and never sync.
-const TABLES: [Table; 6] = [
+const TABLES: [Table; 7] = [
     ("meeting", "meetings", &["id"], &["folder_path"]),
     ("transcript", "transcripts", &["id"], &[]),
     ("summary", "summary_processes", &["meeting_id"], &[]),
     ("notes", "meeting_notes", &["meeting_id"], &[]),
     ("other_speakers", "meeting_other_speakers", &["meeting_id"], &[]),
     ("voice_sample", "voice_samples", &["meeting_id", "speaker_label"], &[]),
+    ("file", "sync_files", &["meeting_id", "name"], &["mtime"]),
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -152,7 +155,7 @@ async fn check_server(config: &SyncConfig) -> Result<(), String> {
     }
 }
 
-fn client() -> reqwest::Client {
+pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().unwrap_or_default()
 }
 
@@ -186,8 +189,12 @@ async fn run<R: Runtime>(app: &AppHandle<R>) -> Result<SyncCounts, String> {
         status.running = true;
     }
     let pool = app.try_state::<AppState>().map(|s| s.db_manager.pool().clone());
+    let recordings = crate::audio::recording_preferences::load_recording_preferences(app)
+        .await
+        .map(|p| p.save_folder)
+        .unwrap_or_else(|_| crate::audio::recording_preferences::get_default_recordings_folder());
     let result = match pool {
-        Some(pool) => sync(&pool, &config).await.map_err(|e| format!("{e:#}")),
+        Some(pool) => sync(&pool, &config, &recordings).await.map_err(|e| format!("{e:#}")),
         None => Err("The database is not open yet".into()),
     };
     {
@@ -217,16 +224,19 @@ async fn run<R: Runtime>(app: &AppHandle<R>) -> Result<SyncCounts, String> {
 
 /// Pulls before pushing: a record changed on both sides is then skipped by
 /// the pull and sent by the push, stamped now, so the newer edit wins.
-async fn sync(pool: &SqlitePool, config: &SyncConfig) -> anyhow::Result<SyncCounts> {
+/// Files come down last, so a long download does not hold up the records.
+async fn sync(pool: &SqlitePool, config: &SyncConfig, recordings: &std::path::Path) -> anyhow::Result<SyncCounts> {
     bail_if_recording()?;
     ensure_tables(pool).await?;
     let purged = purge_trash(pool, now_ms()).await?;
+    crate::sync_files::scan(pool).await?;
     let pulled = pull(pool, config).await?;
     let (pushed, refused) = push(pool, config).await?;
-    Ok(SyncCounts { pulled: purged + pulled + refused, pushed })
+    let arrived = crate::sync_files::download(pool, config, recordings).await?;
+    Ok(SyncCounts { pulled: purged + pulled + refused + arrived, pushed })
 }
 
-fn bail_if_recording() -> anyhow::Result<()> {
+pub(crate) fn bail_if_recording() -> anyhow::Result<()> {
     if crate::audio::recording_commands::is_recording() {
         anyhow::bail!("stopped: a recording started");
     }
@@ -277,10 +287,33 @@ struct PullResponse {
 /// Returns how many records were sent, and how many refused ones were
 /// replaced here by the server's newer version.
 async fn push(pool: &SqlitePool, config: &SyncConfig) -> anyhow::Result<(usize, usize)> {
-    let changes = changed_records(pool, now_ms()).await?;
+    // Records first: file batches wait on uploads, which can take hours on
+    // a slow line, and are small so records go as their files land.
+    let (files, records): (Vec<_>, Vec<_>) =
+        changed_records(pool, now_ms()).await?.into_iter().partition(|(c, _)| c.kind == "file");
     let (mut pushed, mut replaced) = (0, 0);
-    for batch in changes.chunks(PUSH_BATCH) {
+    for batch in records.chunks(PUSH_BATCH).chain(files.chunks(FILE_BATCH)) {
         bail_if_recording()?;
+        let files: Vec<(String, String, String)> = batch
+            .iter()
+            .filter(|(c, _)| c.kind == "file" && !c.deleted)
+            .filter_map(|(c, _)| {
+                let field = |k: &str| c.body.get(k).and_then(|v| v.as_str()).map(String::from);
+                Some((field("meeting_id")?, field("name")?, field("sha256")?))
+            })
+            .collect();
+        let unsent = crate::sync_files::upload(pool, config, &files).await?;
+        let batch: Vec<&(Change, String)> = batch
+            .iter()
+            .filter(|(c, _)| {
+                !(c.kind == "file"
+                    && !c.deleted
+                    && unsent.iter().any(|(m, n)| c.body["meeting_id"] == m.as_str() && c.body["name"] == n.as_str()))
+            })
+            .collect();
+        if batch.is_empty() {
+            continue;
+        }
         let response = client()
             .post(format!("{}/push", config.server_url))
             .bearer_auth(&config.token)
@@ -299,7 +332,7 @@ async fn push(pool: &SqlitePool, config: &SyncConfig) -> anyhow::Result<(usize, 
             anyhow::bail!("the server answered for {answered} of {} changes", batch.len());
         }
         let mut tx = pool.begin().await?;
-        for (change, hash) in batch {
+        for &(change, hash) in &batch {
             if !reply.accepted.iter().any(|a| a.kind == change.kind && a.id == change.id) {
                 continue;
             }
@@ -518,6 +551,10 @@ async fn apply(conn: &mut SqliteConnection, record: &Record, server_wins: bool) 
     .execute(&mut *conn)
     .await?;
 
+    if kind == "file" && current.as_deref() != row_hash(conn, table, keys, local, &columns, &record.id).await?.as_deref() {
+        // Another machine's copy: fetched after the push.
+        sqlx::query(&format!("UPDATE sync_files SET mtime = NULL WHERE {key} = ?")).bind(&record.id).execute(&mut *conn).await?;
+    }
     let restored = if kind == "meeting" {
         sqlx::query("DELETE FROM sync_trash WHERE meeting_id = ?").bind(&record.id).execute(&mut *conn).await?.rows_affected() > 0
     } else {
@@ -574,6 +611,7 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> 
          PRIMARY KEY (kind, id))",
         "CREATE TABLE IF NOT EXISTS sync_cursor (server TEXT PRIMARY KEY, since INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS sync_trash (meeting_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)",
+        crate::sync_files::TABLE,
         "CREATE TABLE IF NOT EXISTS sync_waiting (kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
          updated_at INTEGER NOT NULL, arrived_at INTEGER NOT NULL, PRIMARY KEY (kind, id))",
     ] {
@@ -857,6 +895,24 @@ mod tests {
         apply_one(&pool, record("meeting", "meeting-1", serde_json::Value::Null, 5)).await;
         sqlx::query("DELETE FROM sync_state").execute(&pool).await.unwrap();
         assert!(changed_records(&pool, 6).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_elsewhere_is_marked_for_download() {
+        let pool = pool().await;
+        sqlx::query("INSERT INTO sync_files VALUES ('meeting-1', 'speakers.json', 'aaa', 3, 100)").execute(&pool).await.unwrap();
+        mark_sent(&pool, &changed_records(&pool, 1).await.unwrap()).await;
+        let same = serde_json::json!({ "meeting_id": "meeting-1", "name": "speakers.json", "sha256": "aaa", "size": 3 });
+        assert!(!apply_one(&pool, record("file", "meeting-1/speakers.json", same, 5)).await);
+        let mtime: Option<i64> = sqlx::query_scalar("SELECT mtime FROM sync_files").fetch_one(&pool).await.unwrap();
+        assert_eq!(mtime, Some(100));
+
+        let newer = serde_json::json!({ "meeting_id": "meeting-1", "name": "speakers.json", "sha256": "bbb", "size": 4 });
+        assert!(apply_one(&pool, record("file", "meeting-1/speakers.json", newer, 6)).await);
+        let (sha, mtime): (String, Option<i64>) = sqlx::query_as("SELECT sha256, mtime FROM sync_files").fetch_one(&pool).await.unwrap();
+        assert_eq!((sha.as_str(), mtime), ("bbb", None));
+        // Fetching it is not a change to send back.
+        assert!(changed_records(&pool, 7).await.unwrap().is_empty());
     }
 
     #[tokio::test]

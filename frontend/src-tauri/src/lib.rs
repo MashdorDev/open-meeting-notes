@@ -56,6 +56,7 @@ pub mod parakeet_engine;
 pub mod state;
 pub mod summary;
 pub mod sync;
+mod sync_files;
 pub mod tray;
 pub mod utils;
 pub mod whisper_engine;
