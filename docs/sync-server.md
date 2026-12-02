@@ -59,6 +59,17 @@ API (all under bearer-token auth):
 - Device tokens are created and revoked with a command run in the container
   (`omn-sync token add <device name>`). The server stores only their hashes.
 
+### Running it
+
+```sh
+cd sync-server
+cargo test
+docker build -t omn-sync .
+docker run -d --name omn-sync --restart unless-stopped \
+  -v /mnt/user/appdata/omn-sync:/data -p 8787:8787 omn-sync
+docker exec omn-sync omn-sync token add laptop   # prints the token once
+```
+
 ## App
 
 A `sync/` module in the Rust core and a Sync section in Settings (server URL,

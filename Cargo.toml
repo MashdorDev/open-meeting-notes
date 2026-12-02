@@ -4,6 +4,8 @@ members = [
     "frontend/src-tauri",
     "llama-helper"
 ]
+# Built on its own (its Docker image needs only its folder).
+exclude = ["sync-server"]
 
 # Shared workspace settings
 [workspace.package]
