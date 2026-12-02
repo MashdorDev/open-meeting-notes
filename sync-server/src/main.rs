@@ -8,6 +8,7 @@
 //! Data lives in OMN_SYNC_DATA (default ./data).
 
 mod api;
+mod files;
 mod store;
 
 use anyhow::{bail, Result};
@@ -47,7 +48,7 @@ async fn main() -> Result<()> {
             let addr = std::env::var("OMN_SYNC_ADDR").unwrap_or_else(|_| "0.0.0.0:8787".into());
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             log::info!("omn-sync listening on {addr}, data in {}", data.display());
-            axum::serve(listener, api::router(pool)).with_graceful_shutdown(shutdown()).await?;
+            axum::serve(listener, api::router(pool, data.clone())).with_graceful_shutdown(shutdown()).await?;
         }
         ["token", "add", name] => println!("{}", store::add_device(&pool, name, now_ms()).await?),
         ["token", "list"] => {
