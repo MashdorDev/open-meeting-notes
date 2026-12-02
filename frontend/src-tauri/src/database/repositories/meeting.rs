@@ -9,7 +9,9 @@ pub struct MeetingsRepository;
 impl MeetingsRepository {
     pub async fn get_meetings(pool: &SqlitePool) -> Result<Vec<MeetingModel>, sqlx::Error> {
         let meetings =
-            sqlx::query_as::<_, MeetingModel>("SELECT * FROM meetings ORDER BY created_at DESC")
+            sqlx::query_as::<_, MeetingModel>(
+                "SELECT * FROM meetings WHERE id NOT IN (SELECT meeting_id FROM sync_trash) ORDER BY created_at DESC",
+            )
                 .fetch_all(pool)
                 .await?;
         Ok(meetings)

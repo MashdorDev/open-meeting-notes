@@ -100,7 +100,12 @@ pub fn guess_names(voices: &[Voiceprint], profiles: &[VoiceProfile]) -> Vec<Opti
 /// differ only in case or spacing are one person.
 pub async fn load_voice_profiles(pool: &sqlx::SqlitePool) -> Result<Vec<VoiceProfile>, sqlx::Error> {
     let rows: Vec<(String, i64, String)> =
-        sqlx::query_as("SELECT name, segments, embedding FROM voice_samples ORDER BY meeting_id")
+        // A meeting deleted on another machine stays hidden here for 30 days
+        // (see sync.rs); its voices stop counting at once.
+        sqlx::query_as(
+            "SELECT name, segments, embedding FROM voice_samples
+             WHERE meeting_id NOT IN (SELECT meeting_id FROM sync_trash) ORDER BY meeting_id",
+        )
             .fetch_all(pool)
             .await?;
     let mut sums: HashMap<String, (String, Vec<f32>)> = HashMap::new();
@@ -512,6 +517,7 @@ mod tests {
             .await
             .unwrap();
         crate::database::manager::ensure_voice_samples_table(&pool).await.unwrap();
+        crate::sync::ensure_tables(&pool).await.unwrap();
         sqlx::query(
             "INSERT INTO voice_samples VALUES ('m1', 'Speaker 1', 'Alex', 3, '[1.0, 0.0]'),
              ('m2', 'Speaker 4', 'alex ', 1, '[0.0, 1.0]'), ('m2', 'Speaker 2', 'Sam', 2, '[0.0, 1.0]')",

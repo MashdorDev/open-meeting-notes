@@ -16,6 +16,9 @@ does no transcription and needs no GPU.
 - Everything syncs: audio, transcript lines, speaker names, voices, captions,
   summaries.
 - Conflicts: the last edit wins, per record.
+- Deletes (Dor, 2026-12-02): a meeting deleted on one machine is hidden on
+  the others when they pull, and removed there 30 days after the delete. An
+  edit to it from a machine that still shows it brings it back.
 
 ## What syncs and what never does
 
@@ -99,11 +102,8 @@ device token, last sync time, Sync now).
 1. Server: records, push/pull, tokens, Dockerfile. Tests against a temp
    database. Deployed to dorserver behind the tunnel, after Dor's go-ahead.
 2. App: Settings section, push of meetings and lines (no files yet).
-3. App: pull and merge into the local database; pulled meetings appear.
+3. App: pull and merge into the local database; pulled meetings appear,
+   meetings deleted elsewhere are hidden, then removed after 30 days.
 4. Files: chunked upload and download, audio and meeting-folder files.
-5. Deletes (tombstones both ways) and a sync status line in the sidebar.
+5. A sync status line in the sidebar.
 
-## Open questions
-
-- Whether a meeting deleted on one machine should be deleted everywhere, or
-  only hidden there. PR 5 asks.

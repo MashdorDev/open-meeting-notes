@@ -134,6 +134,14 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
     fetchMeetings();
   }, [serverAddress, fetchMeetings]);
 
+  // Meetings from other machines, and ones deleted there.
+  useEffect(() => {
+    const unlisten = listen('sync-pulled', () => fetchMeetings());
+    return () => {
+      unlisten.then(fn => fn());
+    };
+  }, [fetchMeetings]);
+
   // Auto titles are generated in the background after a recording is saved.
   useEffect(() => {
     const unlisten = listen<{ meeting_id: string; title: string }>('meeting-title-generated', (event) => {

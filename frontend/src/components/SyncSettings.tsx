@@ -12,10 +12,13 @@ interface SyncConfig {
 
 interface SyncStatus {
   last_sync: number | null;
+  last_pulled: number;
   last_pushed: number;
   last_error: string | null;
   running: boolean;
 }
+
+const changes = (n: number) => (n === 1 ? '1 change' : `${n} changes`);
 
 /**
  * The sync server this machine sends its meetings to. Any server running
@@ -59,8 +62,8 @@ export function SyncSettings() {
   const syncNow = async () => {
     setBusy(true);
     try {
-      const pushed = await invoke<number>('sync_now');
-      toast.success(pushed === 1 ? 'Sent 1 change' : `Sent ${pushed} changes`);
+      const counts = await invoke<{ pulled: number; pushed: number }>('sync_now');
+      toast.success(`Received ${changes(counts.pulled)}, sent ${changes(counts.pushed)}`);
     } catch (error) {
       toast.error('Sync failed', { description: String(error) });
     } finally {
@@ -77,7 +80,7 @@ export function SyncSettings() {
       <div>
         <Label className="block text-sm font-medium text-gray-700 mb-1">Sync server</Label>
         <p className="mx-1 mb-2 text-xs text-gray-500">
-          Meetings recorded here are sent to this server, so your other machines can get them. Leave empty to keep
+          Meetings recorded here go to this server, and meetings from your other machines come back from it. Leave empty to keep
           everything on this machine.
         </p>
         <div className="mx-1 space-y-2 max-w-xl">
@@ -109,7 +112,7 @@ export function SyncSettings() {
           {status.last_error
             ? <span className="text-red-600">Last sync failed: {status.last_error}</span>
             : status.last_sync
-              ? `Last synced ${new Date(status.last_sync).toLocaleString()}, ${status.last_pushed} changes sent.`
+              ? `Last synced ${new Date(status.last_sync).toLocaleString()}: received ${changes(status.last_pulled)}, sent ${changes(status.last_pushed)}.`
               : 'Not synced yet. It runs every 10 minutes, or now with Sync now.'}
         </p>
       )}

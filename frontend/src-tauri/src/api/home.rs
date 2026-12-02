@@ -101,6 +101,7 @@ async fn home_overview(pool: &SqlitePool, week_start: DateTime<Utc>, now: DateTi
                 (SELECT MAX(t.audio_end_time) FROM transcripts t WHERE t.meeting_id = m.id),
                 LOWER(s.status), s.result IS NOT NULL, s.updated_at
          FROM meetings m LEFT JOIN summary_processes s ON s.meeting_id = m.id
+         WHERE m.id NOT IN (SELECT meeting_id FROM sync_trash)
          ORDER BY m.created_at DESC",
     )
     .fetch_all(pool)
@@ -289,6 +290,7 @@ mod tests {
         sqlx::query("CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, folder_path TEXT)").execute(&pool).await.unwrap();
         sqlx::query("CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, audio_start_time REAL, audio_end_time REAL, speaker_name TEXT, speaker_label TEXT, speaker_name_pinned INTEGER)").execute(&pool).await.unwrap();
         sqlx::query("CREATE TABLE summary_processes (meeting_id TEXT PRIMARY KEY, status TEXT, result TEXT, updated_at TEXT)").execute(&pool).await.unwrap();
+        crate::sync::ensure_tables(&pool).await.unwrap();
         for (id, title, at, end) in [
             ("a", "Summarized", "2026-11-26T09:00:00Z", 600.0),
             ("b", "Unsummarized", "2026-11-25T09:00:00Z", 600.0),
