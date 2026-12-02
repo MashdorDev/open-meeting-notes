@@ -8,7 +8,7 @@ does no transcription and needs no GPU.
 ## Decisions (Dor, 2026-12-01)
 
 - Hosted on dorserver (Unraid, Docker). Data on the array under
-  `/mnt/disk1/appdata/omn-sync` (816 GB free; the disk path, not
+  `/mnt/disk1/data/appdata/omn-sync` (816 GB free; the disk path, not
   `/mnt/user`, whose FUSE layer breaks SQLite's shared-memory locking); the box has about 3 GB of RAM to
   spare, so the server is one small Rust binary with SQLite.
 - Reachable publicly through the existing Cloudflare tunnel, at a dorzairi.com
@@ -67,7 +67,7 @@ cd sync-server
 cargo test
 docker build -t omn-sync .
 docker run -d --name omn-sync --restart unless-stopped \
-  -v /mnt/disk1/appdata/omn-sync:/data -p 8787:8787 omn-sync
+  -v /mnt/disk1/data/appdata/omn-sync:/data -p 8787:8787 omn-sync
 docker exec omn-sync omn-sync token add laptop   # prints the token once
 ```
 
