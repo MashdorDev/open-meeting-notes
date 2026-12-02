@@ -9,7 +9,7 @@ use super::retranscription::{
     find_audio_file, split_long_segments, RetranscriptionGuard,
     VAD_REDEMPTION_TIME_MS,
 };
-use super::transcription::word_fixes::{apply as apply_word_fixes, WordFix};
+use super::transcription::word_fixes::{apply as apply_word_fixes, bare, WordFix};
 use super::transcription::words::{shift_words, words_from_pieces, words_to_json, TranscriptWord};
 use super::vad::{get_speech_chunks, SpeechSegment};
 use crate::parakeet_engine::ParakeetModel;
@@ -311,8 +311,8 @@ async fn load_model(dir: PathBuf, quantized: bool) -> Result<ParakeetModel> {
 /// the first live version, so running again never loses it.
 async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>, fixes: &[WordFix]) -> Result<usize> {
     let mut tx = pool.begin().await?;
-    let lines: Vec<(String, f64, f64, Option<String>)> = sqlx::query_as(
-        "SELECT id, audio_start_time, audio_end_time, speaker FROM transcripts
+    let lines: Vec<(String, f64, f64, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, audio_start_time, audio_end_time, speaker, COALESCE(live_text, transcript) FROM transcripts
          WHERE meeting_id = ? AND audio_start_time IS NOT NULL AND audio_end_time IS NOT NULL
          ORDER BY audio_start_time, id",
     )
@@ -321,7 +321,12 @@ async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>, 
     .await?;
     let spans: Vec<Span> = lines
         .iter()
-        .map(|(_, start, end, source)| Span { start: *start, end: *end, source: source.as_deref() })
+        .map(|(_, start, end, source, live)| Span {
+            start: *start,
+            end: *end,
+            source: source.as_deref(),
+            live: live.split_whitespace().map(bare).collect(),
+        })
         .collect();
 
     let mut updated = 0;
@@ -359,12 +364,30 @@ const TOUCH_SECONDS: f64 = 0.001;
 /// overlap without two voices.
 const VAD_PADDING_SECONDS: f64 = 0.3;
 
-/// A live line's place on the recording, and which source (`mic` or
-/// `system`) it was heard on.
+/// How far from a line boundary a word may sit and still be moved to the
+/// other line by its live text. The stop pass puts the first word of a line
+/// 0.1 to 0.22 s before where the live pass started that line (2026-12-01
+/// call: "But", "Well", "Oh well" landed on the previous speaker's line).
+const EDGE_SECONDS: f64 = 0.3;
+/// How many live words at each end of a line count as its edge.
+const EDGE_WORDS: usize = 3;
+
+/// A live line's place on the recording, which source (`mic` or `system`)
+/// it was heard on, and its live words for matching (`bare`).
 struct Span<'a> {
     start: f64,
     end: f64,
     source: Option<&'a str>,
+    live: Vec<String>,
+}
+
+impl Span<'_> {
+    fn head(&self) -> &[String] {
+        &self.live[..self.live.len().min(EDGE_WORDS)]
+    }
+    fn tail(&self) -> &[String] {
+        &self.live[self.live.len().saturating_sub(EDGE_WORDS)..]
+    }
 }
 
 /// Groups words by line, in the order of `spans`. Lines that overlap a line
@@ -373,7 +396,8 @@ struct Span<'a> {
 /// voice. A word that starts anywhere inside
 /// such a line's span is dropped. Any other word goes to the eligible line whose span holds its
 /// start, else to the nearest eligible line within MAX_WORD_DISTANCE_SECONDS,
-/// else it is dropped. Words keep their order.
+/// else it is dropped. Words keep their order. Then `fix_edges` moves words
+/// that landed just across a boundary.
 fn assign_words(spans: &[Span], words: Vec<TranscriptWord>) -> Vec<Vec<TranscriptWord>> {
     // Live segments capped mid-speech sit end to start, and their times are
     // rounded along two different paths, so a touching pair can disagree by a
@@ -421,7 +445,46 @@ fn assign_words(spans: &[Span], words: Vec<TranscriptWord>) -> Vec<Vec<Transcrip
             }
         }
     }
+    fix_edges(spans, &eligible, &mut per_line);
     per_line
+}
+
+/// Between two neighbouring lines, a word within EDGE_SECONDS of the
+/// boundary goes to the other line when that line's live text has it at the
+/// facing edge and its own line's does not. Only the words nearest the
+/// boundary move, so order is kept. A line the stop pass gave no words
+/// receives none: one moved word would replace its whole live text.
+fn fix_edges(spans: &[Span], eligible: &[bool], per_line: &mut [Vec<TranscriptWord>]) {
+    for i in 0..spans.len().saturating_sub(1) {
+        let (a, b) = (&spans[i], &spans[i + 1]);
+        if !eligible[i] || !eligible[i + 1] || b.start - a.end > EDGE_SECONDS {
+            continue;
+        }
+        let (left, right) = per_line.split_at_mut(i + 1);
+        let (earlier, later) = (&mut left[i], &mut right[0]);
+        if earlier.is_empty() || later.is_empty() {
+            continue;
+        }
+        let mut moved = false;
+        while let Some(w) = earlier.last() {
+            let text = bare(&w.text);
+            if w.start < b.start - EDGE_SECONDS || !b.head().contains(&text) || a.tail().contains(&text) {
+                break;
+            }
+            later.insert(0, earlier.pop().expect("last word exists"));
+            moved = true;
+        }
+        if moved {
+            continue;
+        }
+        while let Some(w) = later.first() {
+            let text = bare(&w.text);
+            if w.start > a.end + EDGE_SECONDS || !a.tail().contains(&text) || b.head().contains(&text) {
+                break;
+            }
+            earlier.push(later.remove(0));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -433,7 +496,49 @@ mod tests {
     }
 
     fn span(start: f64, end: f64, source: &str) -> Span<'_> {
-        Span { start, end, source: Some(source) }
+        Span { start, end, source: Some(source), live: Vec::new() }
+    }
+
+    fn live(start: f64, end: f64, source: &'static str, text: &str) -> Span<'static> {
+        Span { start, end, source: Some(source), live: text.split_whitespace().map(bare).collect() }
+    }
+
+    fn texts(per_line: &[Vec<TranscriptWord>]) -> Vec<Vec<&str>> {
+        per_line.iter().map(|w| w.iter().map(|w| w.text.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn the_next_speakers_first_word_goes_back_to_their_line() {
+        // 2026-12-01 call: the stop pass put "But" 0.14 s before the mic line
+        // that the live pass started on it.
+        let spans = [
+            live(736.0, 739.95, "system", "You know, I mean I say take it out."),
+            live(739.95, 743.4, "mic", "But we'll see. Do we have a brood?"),
+        ];
+        let words = vec![word("it", 738.37), word("out.", 738.45), word("But", 739.81), word("we'll", 740.13)];
+        assert_eq!(texts(&assign_words(&spans, words)), vec![vec!["it", "out."], vec!["But", "we'll"]]);
+    }
+
+    #[test]
+    fn a_line_without_stop_pass_words_keeps_its_live_text() {
+        let spans = [live(736.0, 739.95, "system", "I say take it out."), live(739.95, 743.4, "mic", "But we'll see.")];
+        let words = vec![word("out.", 738.45), word("But", 739.81)];
+        assert_eq!(texts(&assign_words(&spans, words)), vec![vec!["out.", "But"], vec![]]);
+    }
+
+    #[test]
+    fn a_last_word_just_past_the_boundary_comes_back() {
+        let spans = [live(10.0, 12.0, "system", "the minister matters machine."), live(12.0, 13.0, "mic", "Mm.")];
+        let words = vec![word("matters", 11.5), word("machine.", 12.1), word("Mm.", 12.5)];
+        assert_eq!(texts(&assign_words(&spans, words)), vec![vec!["matters", "machine."], vec!["Mm."]]);
+    }
+
+    #[test]
+    fn edge_words_stay_when_both_lines_have_them_or_they_are_far() {
+        // "you" ends one line and starts the next; "think" is 0.5 s away.
+        let spans = [live(0.0, 5.0, "mic", "I think you"), live(5.0, 8.0, "system", "you think so")];
+        let words = vec![word("think", 4.5), word("you", 4.85), word("so", 5.5)];
+        assert_eq!(texts(&assign_words(&spans, words)), vec![vec!["think", "you"], vec!["so"]]);
     }
 
     #[test]
@@ -474,9 +579,6 @@ mod tests {
             span(793.49, 805.44, "system"),
         ];
         let words = vec![word("say", 780.0), word("Holy", 793.0), word("land.", 793.3), word("He's", 794.0)];
-        let per_line = assign_words(&spans, words);
-        let texts: Vec<Vec<&str>> =
-            per_line.iter().map(|w| w.iter().map(|w| w.text.as_str()).collect()).collect();
-        assert_eq!(texts, vec![vec!["say"], vec!["Holy", "land."], vec!["He's"]]);
+        assert_eq!(texts(&assign_words(&spans, words)), vec![vec!["say"], vec!["Holy", "land."], vec!["He's"]]);
     }
 }

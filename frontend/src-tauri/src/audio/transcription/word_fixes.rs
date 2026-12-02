@@ -93,7 +93,7 @@ fn is_contraction(core: &str) -> bool {
 }
 
 /// A word without case, punctuation or possessive, for matching.
-fn bare(word: &str) -> String {
+pub(crate) fn bare(word: &str) -> String {
     split(word).1.to_lowercase()
 }
 
