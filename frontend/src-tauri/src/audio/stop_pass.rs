@@ -452,7 +452,8 @@ fn assign_words(spans: &[Span], words: Vec<TranscriptWord>) -> Vec<Vec<Transcrip
 /// Between two neighbouring lines, a word within EDGE_SECONDS of the
 /// boundary goes to the other line when that line's live text has it at the
 /// facing edge and its own line's does not. Only the words nearest the
-/// boundary move, so order is kept.
+/// boundary move, so order is kept. A line the stop pass gave no words
+/// receives none: one moved word would replace its whole live text.
 fn fix_edges(spans: &[Span], eligible: &[bool], per_line: &mut [Vec<TranscriptWord>]) {
     for i in 0..spans.len().saturating_sub(1) {
         let (a, b) = (&spans[i], &spans[i + 1]);
@@ -461,6 +462,9 @@ fn fix_edges(spans: &[Span], eligible: &[bool], per_line: &mut [Vec<TranscriptWo
         }
         let (left, right) = per_line.split_at_mut(i + 1);
         let (earlier, later) = (&mut left[i], &mut right[0]);
+        if earlier.is_empty() || later.is_empty() {
+            continue;
+        }
         let mut moved = false;
         while let Some(w) = earlier.last() {
             let text = bare(&w.text);
@@ -513,6 +517,13 @@ mod tests {
         ];
         let words = vec![word("it", 738.37), word("out.", 738.45), word("But", 739.81), word("we'll", 740.13)];
         assert_eq!(texts(&assign_words(&spans, words)), vec![vec!["it", "out."], vec!["But", "we'll"]]);
+    }
+
+    #[test]
+    fn a_line_without_stop_pass_words_keeps_its_live_text() {
+        let spans = [live(736.0, 739.95, "system", "I say take it out."), live(739.95, 743.4, "mic", "But we'll see.")];
+        let words = vec![word("out.", 738.45), word("But", 739.81)];
+        assert_eq!(texts(&assign_words(&spans, words)), vec![vec!["out.", "But"], vec![]]);
     }
 
     #[test]
