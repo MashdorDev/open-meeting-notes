@@ -1132,10 +1132,18 @@ pub async fn api_save_transcript<R: Runtime>(
                 "Successfully saved transcript and created meeting with id: {}",
                 meeting_id
             );
-            // Title first, then names: both use the summary model, which the
-            // built-in AI runs one request at a time.
+            // Caption names first (no model, and they rewrite speakers.json
+            // like the heard names do), then the title, then heard names:
+            // both use the summary model, which the built-in AI runs one
+            // request at a time.
             let (app_bg, pool_bg, meeting_bg) = (app.clone(), pool.clone(), meeting_id.clone());
             tauri::async_runtime::spawn(async move {
+                crate::diarization::caption_names::name_voices_from_captions(
+                    app_bg.clone(),
+                    pool_bg.clone(),
+                    meeting_bg.clone(),
+                )
+                .await;
                 crate::summary::title::generate_meeting_title(
                     app_bg.clone(),
                     pool_bg.clone(),
@@ -1407,9 +1415,10 @@ pub async fn get_speaker_accuracy(
 ///
 /// `ForAccuracy` returns only voice matches, rejected ones included: the
 /// accuracy score measures the voice separation, and a name heard in the
-/// transcript says nothing about it. `Shown` is what Dor is offered: a voice
-/// match he has not rejected, else the name the voice answered to in the
-/// transcript, unless he rejected that name.
+/// transcript says nothing about it. `Shown` is what Dor is offered: the
+/// name the call's captions showed for the voice, else a voice match he has
+/// not rejected, else the name the voice answered to in the transcript,
+/// unless he rejected that name.
 #[derive(Clone, Copy, PartialEq)]
 enum GuessUse {
     ForAccuracy,
@@ -1431,8 +1440,9 @@ fn shown_guess(v: crate::diarization::voiceprints::Voiceprint, use_: GuessUse) -
     match use_ {
         GuessUse::ForAccuracy => v.name,
         GuessUse::Shown => v
-            .name
-            .filter(|_| !v.dismissed)
+            .caption_name
+            .filter(|c| v.caption_dismissed.as_ref() != Some(c))
+            .or(v.name.filter(|_| !v.dismissed))
             .or_else(|| v.heard_name.filter(|h| v.heard_dismissed.as_ref() != Some(h))),
     }
 }
@@ -1504,13 +1514,23 @@ pub async fn dismiss_speaker_guess(
         .iter_mut()
         .find(|v| v.label == speaker_label)
         .ok_or_else(|| format!("No voice {} in this meeting", speaker_label))?;
-    // Reject the guess Dor was shown: the voice match if there was one.
-    if voice.name.is_some() && !voice.dismissed {
-        voice.dismissed = true;
-    } else {
-        voice.heard_dismissed = voice.heard_name.clone();
-    }
+    reject_shown_guess(voice);
     write_voiceprints(&folder, &voices).map_err(|e| format!("Voices not saved: {}", e))
+}
+
+/// Rejects the name Dor was shown, wherever it came from: captions, voice
+/// match and heard name often agree, and one "not this person" covers all.
+fn reject_shown_guess(voice: &mut crate::diarization::voiceprints::Voiceprint) {
+    let Some(shown) = shown_guess(voice.clone(), GuessUse::Shown) else { return };
+    if voice.caption_name.as_ref() == Some(&shown) {
+        voice.caption_dismissed = Some(shown.clone());
+    }
+    if voice.name.as_ref() == Some(&shown) {
+        voice.dismissed = true;
+    }
+    if voice.heard_name.as_ref() == Some(&shown) {
+        voice.heard_dismissed = Some(shown);
+    }
 }
 
 /// Gives the guessed name to the lines of each listed voice (the ones Dor
@@ -2062,7 +2082,7 @@ mod tests {
         use crate::diarization::voiceprints::Voiceprint;
         let v = |name: Option<&str>, dismissed, heard: Option<&str>, heard_dismissed: Option<&str>| Voiceprint {
             label: "Speaker 2".into(), segments: 5, embedding: vec![1.0], name: name.map(Into::into), dismissed,
-            heard_name: heard.map(Into::into), heard_dismissed: heard_dismissed.map(Into::into), lines: 5,
+            heard_name: heard.map(Into::into), heard_dismissed: heard_dismissed.map(Into::into), caption_name: None, caption_dismissed: None, lines: 5,
         };
         // A rejected voice match falls back to the heard name.
         assert_eq!(shown_guess(v(Some("Dan"), true, Some("Alyssa"), None), GuessUse::Shown).as_deref(), Some("Alyssa"));
@@ -2072,6 +2092,25 @@ mod tests {
         // The accuracy score only sees voice matches.
         assert_eq!(shown_guess(v(None, false, Some("Alyssa"), None), GuessUse::ForAccuracy), None);
         assert_eq!(shown_guess(v(Some("Dan"), true, None, None), GuessUse::ForAccuracy).as_deref(), Some("Dan"));
+    }
+
+    #[test]
+    fn a_caption_name_comes_first_until_rejected() {
+        use crate::diarization::voiceprints::Voiceprint;
+        let v = |caption: Option<&str>, caption_dismissed: Option<&str>| Voiceprint {
+            label: "Speaker 2".into(), segments: 5, embedding: vec![1.0], name: Some("Dan".into()), dismissed: false,
+            heard_name: None, heard_dismissed: None, caption_name: caption.map(Into::into),
+            caption_dismissed: caption_dismissed.map(Into::into), lines: 5,
+        };
+        assert_eq!(shown_guess(v(Some("Gus"), None), GuessUse::Shown).as_deref(), Some("Gus"));
+        assert_eq!(shown_guess(v(Some("Gus"), Some("Gus")), GuessUse::Shown).as_deref(), Some("Dan"));
+        // Rejecting a name the voice match also gives hides both.
+        let mut same = v(Some("Dan"), None);
+        reject_shown_guess(&mut same);
+        assert!(same.dismissed);
+        assert_eq!(shown_guess(same, GuessUse::Shown), None);
+        // The accuracy score still measures the voice match alone.
+        assert_eq!(shown_guess(v(Some("Gus"), None), GuessUse::ForAccuracy).as_deref(), Some("Dan"));
     }
     use crate::diarization::voiceprints::{write_voiceprints, Voiceprint};
 
@@ -2104,7 +2143,7 @@ mod tests {
         .unwrap();
         let folder = tempfile::tempdir().unwrap();
         let voice = |label: &str, name: &str, dismissed| Voiceprint {
-            label: label.into(), segments: 5, embedding: vec![0.6, 0.8], name: Some(name.into()), dismissed, heard_name: None, heard_dismissed: None, lines: 5,
+            label: label.into(), segments: 5, embedding: vec![0.6, 0.8], name: Some(name.into()), dismissed, heard_name: None, heard_dismissed: None, caption_name: None, caption_dismissed: None, lines: 5,
         };
         write_voiceprints(
             folder.path(),
@@ -2172,7 +2211,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         write_voiceprints(
             folder.path(),
-            &[Voiceprint { label: "Speaker 2".into(), segments: 7, embedding: vec![0.6, 0.8], name: None, dismissed: false, heard_name: None, heard_dismissed: None, lines: 7 }],
+            &[Voiceprint { label: "Speaker 2".into(), segments: 7, embedding: vec![0.6, 0.8], name: None, dismissed: false, heard_name: None, heard_dismissed: None, caption_name: None, caption_dismissed: None, lines: 7 }],
         )
         .unwrap();
         sqlx::query("INSERT INTO meetings VALUES ('m1', ?), ('m2', NULL)")
