@@ -10,22 +10,39 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 /// Parts beyond this many would be a client bug, not a meeting: at the
 /// app's 16 MB parts it is 160 GB.
 const MAX_PARTS: u32 = 10_000;
+/// An upload untouched this long was given up on.
+const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone)]
-pub struct Files(pub PathBuf);
+pub struct Files {
+    dir: PathBuf,
+    /// One lock per hash: a finish retried while the first is still joining
+    /// (a client timeout, Cloudflare's 100 s limit), or two devices sending
+    /// the same file, would otherwise write the same temp file at once.
+    locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
 
 impl Files {
+    pub fn new(dir: PathBuf) -> Self {
+        Files { dir, locks: Arc::default() }
+    }
+    fn lock(&self, sha: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks.lock().unwrap_or_else(|e| e.into_inner()).entry(sha.to_string()).or_default().clone()
+    }
     fn stored(&self, sha: &str) -> PathBuf {
-        self.0.join("files").join(sha)
+        self.dir.join("files").join(sha)
     }
     fn uploads(&self, sha: &str) -> PathBuf {
-        self.0.join("uploads").join(sha)
+        self.dir.join("uploads").join(sha)
     }
 }
 
@@ -48,6 +65,8 @@ pub async fn put_part(
     if !valid(&sha) || part >= MAX_PARTS {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let lock = files.lock(&sha);
+    let _held = lock.lock().await;
     if tokio::fs::try_exists(files.stored(&sha)).await.unwrap_or(false) {
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -76,6 +95,8 @@ pub async fn finish(Extension(files): Extension<Files>, Path(sha): Path<String>,
     if !valid(&sha) || finish.parts == 0 || finish.parts > MAX_PARTS {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let lock = files.lock(&sha);
+    let _held = lock.lock().await;
     let stored = files.stored(&sha);
     if tokio::fs::try_exists(&stored).await.unwrap_or(false) {
         return StatusCode::NO_CONTENT.into_response();
@@ -158,6 +179,40 @@ pub async fn get(Extension(files): Extension<Files>, Path(sha): Path<String>, me
     }
     let stream = tokio_util::io::ReaderStream::new(file.take(end - start));
     response.body(Body::from_stream(stream)).unwrap_or_else(internal)
+}
+
+/// Removes uploads untouched for ABANDONED, then again every hour: a
+/// device can stop halfway (a meeting deleted, a token revoked) and its
+/// parts would stay on the disk.
+pub async fn sweep_abandoned(files: Files) {
+    let mut every = tokio::time::interval(Duration::from_secs(60 * 60));
+    loop {
+        every.tick().await;
+        let uploads = files.dir.join("uploads");
+        let Ok(mut entries) = tokio::fs::read_dir(&uploads).await else { continue };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let sha = entry.file_name().to_string_lossy().to_string();
+            let lock = files.lock(&sha);
+            let _held = lock.lock().await;
+            if newest_change(&entry.path()).await.is_some_and(|t| t.elapsed().unwrap_or_default() > ABANDONED) {
+                match tokio::fs::remove_dir_all(entry.path()).await {
+                    Ok(()) => log::info!("files: removed the abandoned upload {sha}"),
+                    Err(e) => log::warn!("files: could not remove the abandoned upload {sha}: {e}"),
+                }
+            }
+        }
+    }
+}
+
+async fn newest_change(dir: &FsPath) -> Option<std::time::SystemTime> {
+    let mut newest = tokio::fs::metadata(dir).await.ok()?.modified().ok()?;
+    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if let Ok(modified) = entry.metadata().await.and_then(|m| m.modified()) {
+            newest = newest.max(modified);
+        }
+    }
+    Some(newest)
 }
 
 /// [start, end) of a single `bytes=` range, or None when it cannot be served.

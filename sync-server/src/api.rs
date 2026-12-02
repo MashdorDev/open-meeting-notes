@@ -23,7 +23,7 @@ const MAX_CLOCK_AHEAD_MS: i64 = 5 * 60 * 1000;
 #[derive(Clone)]
 struct Device(String);
 
-pub fn router(pool: SqlitePool, data_dir: std::path::PathBuf) -> Router {
+pub fn router(pool: SqlitePool, files: crate::files::Files) -> Router {
     Router::new()
         .route("/push", post(push))
         .route("/pull", get(pull))
@@ -31,7 +31,7 @@ pub fn router(pool: SqlitePool, data_dir: std::path::PathBuf) -> Router {
         .route("/files/{sha}/parts/{part}", put(crate::files::put_part))
         .route("/files/{sha}/finish", post(crate::files::finish))
         .route_layer(middleware::from_fn_with_state(pool.clone(), auth))
-        .layer(Extension(crate::files::Files(data_dir)))
+        .layer(Extension(files))
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_PUSH_BYTES))
         .with_state(pool)
@@ -167,7 +167,7 @@ mod tests {
         let pool = store::open(&dir).await.unwrap();
         let laptop = store::add_device(&pool, "laptop", 0).await.unwrap();
         let desktop = store::add_device(&pool, "desktop", 0).await.unwrap();
-        Server { router: router(pool, dir.clone()), laptop, desktop, _dir: TempDir(dir) }
+        Server { router: router(pool, crate::files::Files::new(dir.clone())), laptop, desktop, _dir: TempDir(dir) }
     }
 
     async fn call(router: &Router, method: &str, uri: &str, token: Option<&str>, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
@@ -214,6 +214,22 @@ mod tests {
         assert_eq!(raw(&s.router, "GET", &url, &s.desktop, Some("bytes=7-"), vec![]).await, (StatusCode::PARTIAL_CONTENT, content[7..].to_vec()));
         assert_eq!(raw(&s.router, "GET", &url, &s.desktop, Some("bytes=99-"), vec![]).await.0, StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(raw(&s.router, "GET", &url, "wrong", None, vec![]).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn two_finishes_at_once_store_the_file_once_and_whole() {
+        let s = server().await;
+        let content: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&content));
+        let url = format!("/files/{sha}");
+        for (n, part) in content.chunks(1_000_000).enumerate() {
+            raw(&s.router, "PUT", &format!("{url}/parts/{n}"), &s.laptop, None, part.to_vec()).await;
+        }
+        let finish_url = format!("{url}/finish");
+        let finish = || call(&s.router, "POST", &finish_url, Some(&s.laptop), Some(json!({ "parts": 3 })));
+        let (a, b) = tokio::join!(finish(), finish());
+        assert_eq!((a.0, b.0), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
+        assert_eq!(raw(&s.router, "GET", &url, &s.desktop, None, vec![]).await, (StatusCode::OK, content));
     }
 
     #[tokio::test]
