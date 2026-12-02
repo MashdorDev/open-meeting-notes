@@ -5,7 +5,7 @@ use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -23,11 +23,15 @@ const MAX_CLOCK_AHEAD_MS: i64 = 5 * 60 * 1000;
 #[derive(Clone)]
 struct Device(String);
 
-pub fn router(pool: SqlitePool) -> Router {
+pub fn router(pool: SqlitePool, files: crate::files::Files) -> Router {
     Router::new()
         .route("/push", post(push))
         .route("/pull", get(pull))
+        .route("/files/{sha}", get(crate::files::get))
+        .route("/files/{sha}/parts/{part}", put(crate::files::put_part))
+        .route("/files/{sha}/finish", post(crate::files::finish))
         .route_layer(middleware::from_fn_with_state(pool.clone(), auth))
+        .layer(Extension(files))
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(MAX_PUSH_BYTES))
         .with_state(pool)
@@ -163,7 +167,7 @@ mod tests {
         let pool = store::open(&dir).await.unwrap();
         let laptop = store::add_device(&pool, "laptop", 0).await.unwrap();
         let desktop = store::add_device(&pool, "desktop", 0).await.unwrap();
-        Server { router: router(pool), laptop, desktop, _dir: TempDir(dir) }
+        Server { router: router(pool, crate::files::Files::new(dir.clone())), laptop, desktop, _dir: TempDir(dir) }
     }
 
     async fn call(router: &Router, method: &str, uri: &str, token: Option<&str>, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
@@ -176,6 +180,67 @@ mod tests {
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    async fn raw(router: &Router, method: &str, uri: &str, token: &str, range: Option<&str>, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        let mut request = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(range) = range {
+            request = request.header(header::RANGE, range);
+        }
+        let response = router.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+        let status = response.status();
+        (status, axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec())
+    }
+
+    #[tokio::test]
+    async fn a_file_uploaded_in_parts_is_kept_under_its_hash_and_read_back_by_range() {
+        let s = server().await;
+        let content = b"hello, meeting audio".to_vec();
+        let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&content));
+        let url = format!("/files/{sha}");
+        assert_eq!(raw(&s.router, "GET", &url, &s.laptop, None, vec![]).await.0, StatusCode::NOT_FOUND);
+
+        // Out of order, and part 0 twice, as after a retry.
+        assert_eq!(raw(&s.router, "PUT", &format!("{url}/parts/1"), &s.laptop, None, content[7..].to_vec()).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(raw(&s.router, "PUT", &format!("{url}/parts/0"), &s.laptop, None, content[..7].to_vec()).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(raw(&s.router, "PUT", &format!("{url}/parts/0"), &s.laptop, None, content[..7].to_vec()).await.0, StatusCode::NO_CONTENT);
+        let (status, _) = call(&s.router, "POST", &format!("{url}/finish"), Some(&s.laptop), Some(json!({ "parts": 3 }))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = call(&s.router, "POST", &format!("{url}/finish"), Some(&s.laptop), Some(json!({ "parts": 2 }))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        assert_eq!(raw(&s.router, "GET", &url, &s.desktop, None, vec![]).await, (StatusCode::OK, content.clone()));
+        assert_eq!(raw(&s.router, "HEAD", &url, &s.desktop, None, vec![]).await, (StatusCode::OK, vec![]));
+        assert_eq!(raw(&s.router, "GET", &url, &s.desktop, Some("bytes=7-"), vec![]).await, (StatusCode::PARTIAL_CONTENT, content[7..].to_vec()));
+        assert_eq!(raw(&s.router, "GET", &url, &s.desktop, Some("bytes=99-"), vec![]).await.0, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(raw(&s.router, "GET", &url, "wrong", None, vec![]).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn two_finishes_at_once_store_the_file_once_and_whole() {
+        let s = server().await;
+        let content: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&content));
+        let url = format!("/files/{sha}");
+        for (n, part) in content.chunks(1_000_000).enumerate() {
+            raw(&s.router, "PUT", &format!("{url}/parts/{n}"), &s.laptop, None, part.to_vec()).await;
+        }
+        let finish_url = format!("{url}/finish");
+        let finish = || call(&s.router, "POST", &finish_url, Some(&s.laptop), Some(json!({ "parts": 3 })));
+        let (a, b) = tokio::join!(finish(), finish());
+        assert_eq!((a.0, b.0), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
+        assert_eq!(raw(&s.router, "GET", &url, &s.desktop, None, vec![]).await, (StatusCode::OK, content));
+    }
+
+    #[tokio::test]
+    async fn parts_that_do_not_match_their_hash_are_thrown_away() {
+        let s = server().await;
+        let url = format!("/files/{}", "a".repeat(64));
+        raw(&s.router, "PUT", &format!("{url}/parts/0"), &s.laptop, None, b"not that".to_vec()).await;
+        let (status, _) = call(&s.router, "POST", &format!("{url}/finish"), Some(&s.laptop), Some(json!({ "parts": 1 }))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(raw(&s.router, "GET", &url, &s.laptop, None, vec![]).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(raw(&s.router, "PUT", "/files/not-a-hash/parts/0", &s.laptop, None, vec![]).await.0, StatusCode::BAD_REQUEST);
     }
 
     fn change(id: &str, title: &str, updated_at: i64) -> serde_json::Value {

@@ -12,7 +12,7 @@ use std::path::Path;
 
 /// What the app syncs. Anything else is refused, so a typo in a client
 /// cannot fill the database with records nobody reads.
-pub const KINDS: [&str; 6] = ["meeting", "transcript", "summary", "notes", "other_speakers", "voice_sample"];
+pub const KINDS: [&str; 7] = ["meeting", "transcript", "summary", "notes", "other_speakers", "voice_sample", "file"];
 
 /// A record as a client sends it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -53,10 +53,15 @@ API (all under bearer-token auth):
   accepted ones and the current version of the rejected ones.
 - `GET /pull?since=<seq>`: every record changed after `seq`, oldest first,
   paged.
-- `PUT /files/<sha256>` in 32 MB parts, then a finish call that checks the
-  hash. Cloudflare refuses request bodies over 100 MB on the free plan, and
-  a two-hour meeting's audio can pass that.
-- `GET /files/<sha256>` with `Range` support.
+- `PUT /files/<sha256>/parts/<n>` (the app sends 16 MB parts), then
+  `POST /files/<sha256>/finish` with `{"parts": N}`, which joins them and
+  keeps the file only when it hashes to `<sha256>`. Cloudflare refuses
+  request bodies over 100 MB on the free plan, and a two-hour meeting's
+  audio can pass that. A part sent twice, after a retry, is fine.
+- `GET /files/<sha256>` with `Range` support; `HEAD` tells whether the
+  server has the file, so a file is uploaded once.
+- A `file` record (`<meeting id>/<file name>`, body with `meeting_id`,
+  `name`, `sha256`, `size`) says which meeting a stored file belongs to.
 - Device tokens are created and revoked with a command run in the container
   (`omn-sync token add <device name>`). The server stores only their hashes.
 
