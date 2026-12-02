@@ -79,6 +79,16 @@ docker run -d --name omn-sync --restart unless-stopped \
 docker exec omn-sync omn-sync token add laptop   # prints the token once
 ```
 
+Deployed 2026-12-02 at https://sync.dorzairi.com (tunnel route to
+10.0.0.200:8787). dorserver runs the image CI publishes from main, not a
+local build:
+
+```sh
+docker pull ghcr.io/mashdordev/omn-sync:latest
+docker rm -f omn-sync
+docker run -d --name omn-sync --restart unless-stopped   -v /mnt/disk1/data/appdata/omn-sync:/data -p 8787:8787 ghcr.io/mashdordev/omn-sync:latest
+```
+
 ## App
 
 A `sync/` module in the Rust core and a Sync section in Settings (server URL,
