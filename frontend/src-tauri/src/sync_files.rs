@@ -4,6 +4,7 @@
 //! server stores each hash once, so audio is uploaded once.
 
 use crate::sync::{bail_if_recording, client, SyncConfig};
+use log::warn;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,10 @@ const FILES: [&str; 7] =
     ["audio.mp4", "speakers.json", "captions.json", "speaker-folds.json", "own-voice.json", "metadata.json", "transcripts.json"];
 /// Well under Cloudflare's 100 MB limit on request bodies.
 const PART: usize = 16 * 1024 * 1024;
-/// A long meeting's audio on a slow line.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// One part up, or a whole file down, on a slow line: the whole-request
+/// timeout covers the body, and a 16 MB part on a 1 Mbps uplink takes over
+/// two minutes. A download cut off carries on from where it stopped.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// `mtime` stays on this machine; NULL means the file listed is not here
 /// yet (pulled, or changed elsewhere) and is downloaded.
@@ -41,6 +44,10 @@ async fn hash_file(path: PathBuf) -> anyhow::Result<String> {
     .await?
 }
 
+fn transfer_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).timeout(TRANSFER_TIMEOUT).build()?)
+}
+
 /// Brings sync_files up to date with the meeting folders: a new or changed
 /// file gets its hash (only when its size or time changed, since hashing
 /// audio takes a while), and a file removed here, or a meeting gone, drops
@@ -53,6 +60,11 @@ pub(crate) async fn scan(pool: &SqlitePool) -> anyhow::Result<()> {
     .fetch_all(pool)
     .await?;
     for (meeting_id, folder) in meetings {
+        // A missing folder (a drive unplugged, the recordings moved) is not
+        // every file in it deleted.
+        if !tokio::fs::try_exists(&folder).await.unwrap_or(false) {
+            continue;
+        }
         for name in FILES {
             let path = Path::new(&folder).join(name);
             let listed: Option<(i64, Option<i64>)> =
@@ -78,6 +90,7 @@ pub(crate) async fn scan(pool: &SqlitePool) -> anyhow::Result<()> {
                     if listed == Some((size, Some(mtime))) {
                         continue;
                     }
+                    bail_if_recording()?;
                     let sha = hash_file(path).await?;
                     sqlx::query(
                         "INSERT INTO sync_files (meeting_id, name, sha256, size, mtime) VALUES (?, ?, ?, ?, ?)
@@ -100,67 +113,80 @@ pub(crate) async fn scan(pool: &SqlitePool) -> anyhow::Result<()> {
 }
 
 /// Sends the bytes of each file about to be pushed, unless the server has
-/// them already. Called before the file records go, so a record never
-/// names a hash the server cannot hand out.
-pub(crate) async fn upload(pool: &SqlitePool, config: &SyncConfig, files: &[(String, String, String)]) -> anyhow::Result<()> {
+/// them already. Returns the files that could not be sent (a slow line, a
+/// file changed while read, a server too old to store files): their
+/// records wait for the next sync, so no record names a hash the server
+/// lacks, and everything else goes now.
+pub(crate) async fn upload(
+    pool: &SqlitePool,
+    config: &SyncConfig,
+    files: &[(String, String, String)],
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut unsent = Vec::new();
     for (meeting_id, name, sha) in files {
         bail_if_recording()?;
-        let url = format!("{}/files/{sha}", config.server_url);
-        let have = client().head(&url).bearer_auth(&config.token).send().await?.status();
-        if have.is_success() {
-            continue;
-        }
-        if have != reqwest::StatusCode::NOT_FOUND {
-            anyhow::bail!("the server answered {have} for {name}");
-        }
-        let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
-            .bind(meeting_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
-        let Some(folder) = folder else { anyhow::bail!("{meeting_id} has no folder for {name}") };
-        let mut file = tokio::fs::File::open(Path::new(&folder).join(name)).await?;
-        let mut parts = 0;
-        loop {
-            let mut part = Vec::with_capacity(PART);
-            (&mut file).take(PART as u64).read_to_end(&mut part).await?;
-            // An empty file is one empty part.
-            if part.is_empty() && parts > 0 {
-                break;
-            }
-            let last = part.len() < PART;
-            let response = client()
-                .put(format!("{url}/parts/{parts}"))
-                .bearer_auth(&config.token)
-                .body(part)
-                .send()
-                .await?;
-            if !response.status().is_success() {
-                anyhow::bail!("the server answered {} for part {parts} of {name}", response.status());
-            }
-            parts += 1;
-            if last {
-                break;
-            }
+        if let Err(e) = upload_one(pool, config, meeting_id, name, sha).await {
             bail_if_recording()?;
+            warn!("Sync: {name} of {meeting_id} not sent this time: {e:#}");
+            unsent.push((meeting_id.clone(), name.clone()));
         }
-        let response = client()
-            .post(format!("{url}/finish"))
-            .bearer_auth(&config.token)
-            .json(&serde_json::json!({ "parts": parts }))
-            .send()
-            .await?;
+    }
+    Ok(unsent)
+}
+
+async fn upload_one(pool: &SqlitePool, config: &SyncConfig, meeting_id: &str, name: &str, sha: &str) -> anyhow::Result<()> {
+    let url = format!("{}/files/{sha}", config.server_url);
+    let have = client().head(&url).bearer_auth(&config.token).send().await?.status();
+    if have.is_success() {
+        return Ok(());
+    }
+    if have != reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!("the server answered {have}");
+    }
+    let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
+        .bind(meeting_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    let Some(folder) = folder else { anyhow::bail!("the meeting has no folder") };
+    let mut file = tokio::fs::File::open(Path::new(&folder).join(name)).await?;
+    let client = transfer_client()?;
+    let mut parts = 0;
+    loop {
+        bail_if_recording()?;
+        let mut part = Vec::with_capacity(PART);
+        (&mut file).take(PART as u64).read_to_end(&mut part).await?;
+        // An empty file is one empty part.
+        if part.is_empty() && parts > 0 {
+            break;
+        }
+        let last = part.len() < PART;
+        let response = client.put(format!("{url}/parts/{parts}")).bearer_auth(&config.token).body(part).send().await?;
         if !response.status().is_success() {
-            // 422: the file changed while it was read. The next scan sees it.
-            anyhow::bail!("the server answered {} for {name}: {}", response.status(), response.text().await.unwrap_or_default());
+            anyhow::bail!("the server answered {} for part {parts}", response.status());
         }
+        parts += 1;
+        if last {
+            break;
+        }
+    }
+    let response = client
+        .post(format!("{url}/finish"))
+        .bearer_auth(&config.token)
+        .json(&serde_json::json!({ "parts": parts }))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        // 422: the file changed while it was read. The next scan sees it.
+        anyhow::bail!("the server answered {}: {}", response.status(), response.text().await.unwrap_or_default());
     }
     Ok(())
 }
 
 /// Fetches every listed file that is not here yet. A meeting pulled from
-/// another machine gets a folder in this machine's recordings folder.
-/// Returns how many files arrived.
+/// another machine gets a folder in this machine's recordings folder. A
+/// file that fails is tried again next sync, carrying on where it stopped,
+/// and does not hold up the others. Returns how many files arrived.
 pub(crate) async fn download(pool: &SqlitePool, config: &SyncConfig, recordings: &Path) -> anyhow::Result<usize> {
     let wanted: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
         "SELECT f.meeting_id, f.name, f.sha256, m.folder_path, m.title FROM sync_files f JOIN meetings m ON m.id = f.meeting_id
@@ -171,77 +197,109 @@ pub(crate) async fn download(pool: &SqlitePool, config: &SyncConfig, recordings:
     let mut arrived = 0;
     for (meeting_id, name, sha, folder, title) in wanted {
         bail_if_recording()?;
-        let response = reqwest::Client::builder()
-            .timeout(DOWNLOAD_TIMEOUT)
-            .build()?
-            .get(format!("{}/files/{sha}", config.server_url))
-            .bearer_auth(&config.token)
-            .send()
-            .await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            // Its machine has not finished sending it; the next sync tries again.
+        let Some(folder) = meeting_folder(pool, recordings, &meeting_id, folder, &title).await? else {
             continue;
-        }
-        if !response.status().is_success() {
-            anyhow::bail!("the server answered {} for {name}", response.status());
-        }
-        let folder = match folder.filter(|f| !f.is_empty()) {
-            Some(folder) => PathBuf::from(folder),
-            None => {
-                let short = meeting_id.trim_start_matches("meeting-").chars().take(8).collect::<String>();
-                let folder = recordings.join(format!("{}_{short}", crate::audio::audio_processing::sanitize_filename(&title)));
-                tokio::fs::create_dir_all(&folder).await?;
-                sqlx::query("UPDATE meetings SET folder_path = ? WHERE id = ?")
-                    .bind(folder.to_string_lossy().to_string())
-                    .bind(&meeting_id)
-                    .execute(pool)
-                    .await?;
-                folder
-            }
         };
-        tokio::fs::create_dir_all(&folder).await?;
-        let path = folder.join(&name);
-        let partial = folder.join(format!("{name}.download"));
-        let got = save(response, &partial).await;
-        let got = match got {
-            Ok(got) => got,
+        match download_one(pool, config, &folder, &meeting_id, &name, &sha).await {
+            Ok(true) => arrived += 1,
+            Ok(false) => {}
             Err(e) => {
-                let _ = tokio::fs::remove_file(&partial).await;
-                return Err(e);
+                bail_if_recording()?;
+                warn!("Sync: {name} of {meeting_id} not fetched this time: {e:#}");
             }
-        };
-        if got != sha {
-            let _ = tokio::fs::remove_file(&partial).await;
-            anyhow::bail!("{name} arrived damaged (hash {got})");
         }
-        tokio::fs::rename(&partial, &path).await?;
-        let meta = tokio::fs::metadata(&path).await?;
-        // Only if the listing still names this copy: a pull since may have
-        // listed a newer one.
-        sqlx::query("UPDATE sync_files SET size = ?, mtime = ? WHERE meeting_id = ? AND name = ? AND sha256 = ?")
-            .bind(meta.len() as i64)
-            .bind(modified_ms(&meta))
-            .bind(&meeting_id)
-            .bind(&name)
-            .bind(&sha)
-            .execute(pool)
-            .await?;
-        arrived += 1;
     }
     Ok(arrived)
 }
 
-/// Writes the response to `path` and returns its hash.
-async fn save(mut response: reqwest::Response, path: &Path) -> anyhow::Result<String> {
+/// The meeting's folder, made in the recordings folder for a meeting from
+/// another machine. None while the folder it has lives somewhere not here
+/// now (a drive unplugged).
+async fn meeting_folder(
+    pool: &SqlitePool,
+    recordings: &Path,
+    meeting_id: &str,
+    folder: Option<String>,
+    title: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(folder) = folder.filter(|f| !f.is_empty()).map(PathBuf::from) {
+        if !folder.parent().is_some_and(Path::exists) {
+            return Ok(None);
+        }
+        tokio::fs::create_dir_all(&folder).await?;
+        return Ok(Some(folder));
+    }
+    let short = meeting_id.trim_start_matches("meeting-").chars().take(8).collect::<String>();
+    let folder = recordings.join(format!("{}_{short}", crate::audio::audio_processing::sanitize_filename(title)));
+    tokio::fs::create_dir_all(&folder).await?;
+    sqlx::query("UPDATE meetings SET folder_path = ? WHERE id = ?")
+        .bind(folder.to_string_lossy().to_string())
+        .bind(meeting_id)
+        .execute(pool)
+        .await?;
+    Ok(Some(folder))
+}
+
+async fn download_one(
+    pool: &SqlitePool,
+    config: &SyncConfig,
+    folder: &Path,
+    meeting_id: &str,
+    name: &str,
+    sha: &str,
+) -> anyhow::Result<bool> {
+    // Named after the hash, so a piece of another version is never
+    // carried on.
+    let partial = folder.join(format!("{name}.{}.download", &sha[..sha.len().min(12)]));
+    let have = tokio::fs::metadata(&partial).await.map_or(0, |m| m.len());
+    let mut request = transfer_client()?.get(format!("{}/files/{sha}", config.server_url)).bearer_auth(&config.token);
+    if have > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    match status {
+        // Its machine has not finished sending it.
+        reqwest::StatusCode::NOT_FOUND => return Ok(false),
+        // All of it is here already.
+        reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {}
+        status if status.is_success() => {
+            // 206 carries on after `have`; 200 is the whole file again.
+            save(response, &partial, status == reqwest::StatusCode::PARTIAL_CONTENT).await?;
+        }
+        status => anyhow::bail!("the server answered {status}"),
+    }
+    if hash_file(partial.clone()).await? != sha {
+        let _ = tokio::fs::remove_file(&partial).await;
+        anyhow::bail!("it arrived damaged");
+    }
+    let path = folder.join(name);
+    tokio::fs::rename(&partial, &path).await?;
+    let meta = tokio::fs::metadata(&path).await?;
+    // Only if the listing still names this copy: a pull since may have
+    // listed a newer one.
+    sqlx::query("UPDATE sync_files SET size = ?, mtime = ? WHERE meeting_id = ? AND name = ? AND sha256 = ?")
+        .bind(meta.len() as i64)
+        .bind(modified_ms(&meta))
+        .bind(meeting_id)
+        .bind(name)
+        .bind(sha)
+        .execute(pool)
+        .await?;
+    Ok(true)
+}
+
+/// Writes the response to `path`, after what is there when `append`, and
+/// stops when a recording starts; the next sync carries on.
+async fn save(mut response: reqwest::Response, path: &Path, append: bool) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let mut out = tokio::fs::File::create(path).await?;
-    let mut hasher = Sha256::new();
+    let mut out = tokio::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(path).await?;
     while let Some(chunk) = response.chunk().await? {
-        hasher.update(&chunk);
+        bail_if_recording()?;
         out.write_all(&chunk).await?;
     }
     out.flush().await?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -279,6 +337,16 @@ mod tests {
         std::fs::remove_file(dir.path().join("speakers.json")).unwrap();
         scan(&pool).await.unwrap();
         assert!(listed(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missing_folder_is_not_its_files_deleted() {
+        let (pool, dir) = setup().await;
+        std::fs::write(dir.path().join("speakers.json"), b"{}").unwrap();
+        scan(&pool).await.unwrap();
+        sqlx::query("UPDATE meetings SET folder_path = 'Z:/unplugged/Standup'").execute(&pool).await.unwrap();
+        scan(&pool).await.unwrap();
+        assert_eq!(listed(&pool).await.len(), 1);
     }
 
     #[tokio::test]

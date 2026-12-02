@@ -297,7 +297,18 @@ async fn push(pool: &SqlitePool, config: &SyncConfig) -> anyhow::Result<(usize, 
                 Some((field("meeting_id")?, field("name")?, field("sha256")?))
             })
             .collect();
-        crate::sync_files::upload(pool, config, &files).await?;
+        let unsent = crate::sync_files::upload(pool, config, &files).await?;
+        let batch: Vec<&(Change, String)> = batch
+            .iter()
+            .filter(|(c, _)| {
+                !(c.kind == "file"
+                    && !c.deleted
+                    && unsent.iter().any(|(m, n)| c.body["meeting_id"] == m.as_str() && c.body["name"] == n.as_str()))
+            })
+            .collect();
+        if batch.is_empty() {
+            continue;
+        }
         let response = client()
             .post(format!("{}/push", config.server_url))
             .bearer_auth(&config.token)
@@ -316,7 +327,7 @@ async fn push(pool: &SqlitePool, config: &SyncConfig) -> anyhow::Result<(usize, 
             anyhow::bail!("the server answered for {answered} of {} changes", batch.len());
         }
         let mut tx = pool.begin().await?;
-        for (change, hash) in batch {
+        for &(change, hash) in &batch {
             if !reply.accepted.iter().any(|a| a.kind == change.kind && a.id == change.id) {
                 continue;
             }
