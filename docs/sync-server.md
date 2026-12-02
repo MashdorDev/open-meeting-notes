@@ -1,0 +1,92 @@
+# Sync server
+
+Goal: every meeting recorded on any of Dor's machines shows up on all of them,
+with audio, transcript, speaker names and summary. Machines keep recording and
+transcribing locally; the server only stores and hands out what they send. It
+does no transcription and needs no GPU.
+
+## Decisions (Dor, 2026-12-01)
+
+- Hosted on dorserver (Unraid, Docker). Data on the array under
+  `/mnt/user/appdata/omn-sync` (816 GB free); the box has about 3 GB of RAM to
+  spare, so the server is one small Rust binary with SQLite.
+- Reachable publicly through the existing Cloudflare tunnel, at a dorzairi.com
+  hostname. Each device signs in with its own token.
+- Everything syncs: audio, transcript lines, speaker names, voices, captions,
+  summaries.
+- Conflicts: the last edit wins, per record.
+
+## What syncs and what never does
+
+| Synced | Where it lives locally |
+|---|---|
+| Meeting (id, title, created/updated) | `meetings` (not `folder_path`: each machine has its own) |
+| Transcript lines, word times, live text, speaker label/name/pin | `transcripts` |
+| Summary and its state | `summary_processes` |
+| Notes | `meeting_notes` |
+| Other-side names | `meeting_other_speakers` |
+| Voice samples (profiles are built from these) | `voice_samples` |
+| `audio.mp4`, `speakers.json`, `captions.json`, `speaker-folds.json`, `own-voice.json`, `metadata.json`, `transcripts.json` | meeting folder |
+
+Never synced: `settings` and `transcript_settings` (API keys, model choice per
+machine), word fixes, models, logs.
+
+Meeting ids are already random UUIDs (`meeting-<uuid>`), so two machines never
+pick the same one.
+
+## Server
+
+A new crate `sync-server/` in this repo, built into a Docker image.
+
+- axum + sqlx (SQLite, same stack as the app).
+- Every record the server holds is stored as `(kind, id, body JSON,
+  updated_at, device, seq)`. `seq` is a server-wide counter that goes up on
+  every accepted change; deletes are kept as tombstones.
+- Files are stored by SHA-256 under `files/`, and a meeting record lists its
+  files by name and hash, so audio is uploaded once and never twice.
+
+API (all under bearer-token auth):
+
+- `POST /push`: a batch of records. Each is accepted when its `updated_at` is
+  newer than what the server has (last edit wins); the reply lists the
+  accepted ones and the current version of the rejected ones.
+- `GET /pull?since=<seq>`: every record changed after `seq`, oldest first,
+  paged.
+- `PUT /files/<sha256>` in 32 MB parts, then a finish call that checks the
+  hash. Cloudflare refuses request bodies over 100 MB on the free plan, and
+  a two-hour meeting's audio can pass that.
+- `GET /files/<sha256>` with `Range` support.
+- Device tokens are created and revoked with a command run in the container
+  (`omn-sync token add <device name>`). The server stores only their hashes.
+
+## App
+
+A `sync/` module in the Rust core and a Sync section in Settings (server URL,
+device token, last sync time, Sync now).
+
+- Changes are found without touching the existing tables: a `sync_state`
+  table (created on first use, like `meeting_other_speakers`, so an upstream
+  build can still open the database) keeps a hash of each synced record. A
+  record whose hash changed is pushed, stamped with the time the change was
+  seen.
+- Runs after a meeting is saved, after the stop pass, every 10 minutes while
+  the app is open, and from Sync now. Never while recording.
+- A pulled meeting gets a folder in this machine's recordings folder; its
+  audio is downloaded in the background, and the meeting page shows the
+  transcript before the audio arrives.
+- A pulled change to a record that also changed here since the last sync:
+  the newer `updated_at` wins, the same rule the server uses.
+
+## Pull requests, in order
+
+1. Server: records, push/pull, tokens, Dockerfile. Tests against a temp
+   database. Deployed to dorserver behind the tunnel, after Dor's go-ahead.
+2. App: Settings section, push of meetings and lines (no files yet).
+3. App: pull and merge into the local database; pulled meetings appear.
+4. Files: chunked upload and download, audio and meeting-folder files.
+5. Deletes (tombstones both ways) and a sync status line in the sidebar.
+
+## Open questions
+
+- Whether a meeting deleted on one machine should be deleted everywhere, or
+  only hidden there. PR 5 asks.
