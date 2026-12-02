@@ -530,7 +530,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let print = |label: &str, heard: Option<&str>| Voiceprint {
             label: label.into(), segments: 3, embedding: vec![1.0], name: None, dismissed: false,
-            heard_name: heard.map(Into::into), heard_dismissed: None, lines: 3,
+            heard_name: heard.map(Into::into), heard_dismissed: None, caption_name: None, caption_dismissed: None, lines: 3,
         };
         write_voiceprints(folder.path(), &[print("Speaker 1", Some("Old")), print("Speaker 2", None)]).unwrap();
         let heard = vec![("Speaker 2".to_string(), "Alyssa".to_string())];

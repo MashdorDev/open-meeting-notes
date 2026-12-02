@@ -44,6 +44,13 @@ pub struct Voiceprint {
     /// heard on a later pass is offered again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heard_dismissed: Option<String>,
+    /// The name the call app's captions showed for this voice's words.
+    /// Offered before the other guesses, and replaced on each pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_name: Option<String>,
+    /// The caption name Dor said is wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_dismissed: Option<String>,
     /// Transcript lines given this label, short ones included (`segments`
     /// counts only the lines long enough to move the average).
     #[serde(default)]
@@ -433,13 +440,13 @@ mod tests {
     fn round_trips_through_the_meeting_folder() {
         let folder = tempfile::tempdir().unwrap();
         assert!(read_voiceprints(folder.path()).unwrap().is_empty());
-        let prints = vec![Voiceprint { label: "Speaker 1".into(), segments: 4, embedding: vec![0.6, 0.8], name: Some("Alex".into()), dismissed: true, heard_name: None, heard_dismissed: None, lines: 6 }];
+        let prints = vec![Voiceprint { label: "Speaker 1".into(), segments: 4, embedding: vec![0.6, 0.8], name: Some("Alex".into()), dismissed: true, heard_name: None, heard_dismissed: None, caption_name: None, caption_dismissed: None, lines: 6 }];
         write_voiceprints(folder.path(), &prints).unwrap();
         assert_eq!(read_voiceprints(folder.path()).unwrap(), prints);
     }
 
     fn voice(label: &str, segments: usize, embedding: Vec<f32>) -> Voiceprint {
-        Voiceprint { label: label.into(), segments, embedding, name: None, dismissed: false, heard_name: None, heard_dismissed: None, lines: segments }
+        Voiceprint { label: label.into(), segments, embedding, name: None, dismissed: false, heard_name: None, heard_dismissed: None, caption_name: None, caption_dismissed: None, lines: segments }
     }
 
     #[test]
@@ -537,7 +544,7 @@ mod tests {
     }
 
     fn mic_voice(label: &str, segments: usize, embedding: [f32; 2]) -> Voiceprint {
-        Voiceprint { label: label.into(), segments, embedding: embedding.to_vec(), name: None, dismissed: false, heard_name: None, heard_dismissed: None, lines: segments }
+        Voiceprint { label: label.into(), segments, embedding: embedding.to_vec(), name: None, dismissed: false, heard_name: None, heard_dismissed: None, caption_name: None, caption_dismissed: None, lines: segments }
     }
 
     #[test]

@@ -188,6 +188,11 @@ pub async fn start_retranscription<R: Runtime>(
                     state.db_manager.pool().clone(),
                     res.meeting_id.clone(),
                 ));
+                tauri::async_runtime::spawn(crate::diarization::caption_names::name_voices_from_captions(
+                    app.clone(),
+                    state.db_manager.pool().clone(),
+                    res.meeting_id.clone(),
+                ));
             }
             let _ = app.emit(
                 "retranscription-complete",
