@@ -441,9 +441,15 @@ async fn push(pool: &SqlitePool, config: &SyncConfig) -> anyhow::Result<(usize, 
             if !reply.accepted.iter().any(|a| a.kind == change.kind && a.id == change.id) {
                 continue;
             }
-            // A restore's floor is for its first send only: later edits
-            // stamped the same would tie with it and be refused.
-            sqlx::query("DELETE FROM sync_floor WHERE kind = ? AND id = ?").bind(change.kind).bind(&change.id).execute(&mut *tx).await?;
+            // Each send of a restored record goes out above the last one
+            // until this clock passes the floor: an edit stamped lower
+            // would be refused while the server holds the restore's stamp.
+            sqlx::query("UPDATE sync_floor SET at = ? WHERE kind = ? AND id = ?")
+                .bind(change.updated_at + 1)
+                .bind(change.kind)
+                .bind(&change.id)
+                .execute(&mut *tx)
+                .await?;
             if change.deleted {
                 forget(&mut tx, change.kind, &change.id).await?;
             } else {
