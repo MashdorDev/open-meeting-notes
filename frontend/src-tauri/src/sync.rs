@@ -843,7 +843,8 @@ async fn changed_records(pool: &SqlitePool, now: i64) -> Result<Vec<(Change, Str
         .fetch_all(&mut *conn)
         .await?;
         for id in gone {
-            changes.push((Change { kind, id, body: serde_json::Value::Null, updated_at: now, deleted: true }, String::new()));
+            let updated_at = stamp(kind, &id);
+            changes.push((Change { kind, id, body: serde_json::Value::Null, updated_at, deleted: true }, String::new()));
         }
     }
     Ok(changes)
