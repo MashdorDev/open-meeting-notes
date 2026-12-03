@@ -22,7 +22,7 @@ use super::speaker_source::{Attribution, SpeakerEnergyTimeline};
 /// as system audio) a 2000ms redemption keeps one VAD segment open
 /// indefinitely, withholds live transcript emission, and overruns the
 /// accumulated-speech-buffer warning threshold.
-const VAD_REDEMPTION_TIME_MS: u32 = 500;
+pub(crate) const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
 /// Even 500ms is too long a pause to wait for when speech never stops: a
 /// podcast played as system audio produced a first segment of 57 s, so the
@@ -752,6 +752,8 @@ pub struct AudioPipeline {
     /// Removes speaker playback from the mic, with the system window as the
     /// reference, before the windows are mixed.
     echo_canceller: Option<super::echo_cancellation::MicEchoCanceller>,
+    /// `OMN_DEBUG_TRACKS` only: the mic and system tracks as WAVs.
+    debug_tracks: Option<super::debug_tracks::DebugTracks>,
 }
 
 impl AudioPipeline {
@@ -860,6 +862,7 @@ impl AudioPipeline {
             sys_vad,
             mic_normalizer,
             echo_canceller,
+            debug_tracks: super::debug_tracks::DebugTracks::from_env(sample_rate),
         })
     }
 
@@ -936,10 +939,11 @@ impl AudioPipeline {
     /// channel is sent on its own, since the mix would keep only one voice.
     fn send_segment(&mut self, segment: SpeechSegment) {
         let (start_ms, end_ms) = (segment.start_timestamp_ms, segment.end_timestamp_ms);
+        let mic_speech_since = self.mic_vad.active_speech_start_ms();
         let (attribution, evidence) = self.speaker_timeline.source_for(
             start_ms,
             end_ms,
-            self.mic_vad.active_speech_start_ms(),
+            mic_speech_since,
             self.sys_vad.active_speech_start_ms(),
         );
         info!(
@@ -956,23 +960,30 @@ impl AudioPipeline {
         );
 
         let parts = match attribution {
-            Attribution::Single(source) => vec![(source, segment.samples)],
+            Attribution::Single(source) => vec![(source, start_ms, segment.samples)],
             Attribution::Split => [DeviceType::Microphone, DeviceType::System]
                 .into_iter()
                 .filter_map(|source| {
+                    let (from_ms, to_ms) = match source {
+                        DeviceType::Microphone => self
+                            .speaker_timeline
+                            .mic_speech_span(start_ms, end_ms, mic_speech_since)
+                            .unwrap_or((start_ms, end_ms)),
+                        DeviceType::System => (start_ms, end_ms),
+                    };
                     let raw = self
                         .speaker_timeline
-                        .channel_audio(&source, start_ms, end_ms, self.sample_rate)?;
-                    Some((source, ContinuousVadProcessor::resample_rate_to_16k(&raw, self.sample_rate)))
+                        .channel_audio(&source, from_ms, to_ms, self.sample_rate)?;
+                    Some((source, from_ms, ContinuousVadProcessor::resample_rate_to_16k(&raw, self.sample_rate)))
                 })
                 .collect(),
         };
 
-        for (source, samples) in parts {
+        for (source, part_start_ms, samples) in parts {
             let chunk = AudioChunk {
                 data: samples,
                 sample_rate: 16000,
-                timestamp: start_ms / 1000.0,
+                timestamp: part_start_ms / 1000.0,
                 chunk_id: self.chunk_id_counter,
                 device_type: source,
             };
@@ -987,6 +998,9 @@ impl AudioPipeline {
     /// Echo cancellation, then mic loudness normalization, of one aligned
     /// window, before it is mixed.
     fn condition_mic(&mut self, mic_window: &mut Vec<f32>, sys_window: &mut Vec<f32>) {
+        if let Some(tracks) = self.debug_tracks.as_mut() {
+            tracks.write_raw_mic(mic_window);
+        }
         if let Some(aec) = self.echo_canceller.as_mut() {
             aec.process(mic_window, sys_window);
         }
@@ -1001,6 +1015,9 @@ impl AudioPipeline {
 
     /// Mix one window and send it to the VAD (transcription) and the recording.
     fn mix_and_dispatch(&mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64) {
+        if let Some(tracks) = self.debug_tracks.as_mut() {
+            tracks.write(mic_window, sys_window);
+        }
         self.speaker_timeline.push_window(mic_window, sys_window, self.sample_rate);
         match self.mic_vad.process_audio(mic_window) {
             Ok(mic_segments) => {
@@ -1083,7 +1100,10 @@ impl AudioPipeline {
         match self.mic_vad.flush() {
             Ok(mic_segments) => {
                 for s in mic_segments {
-                    self.speaker_timeline.add_mic_speech(s.start_timestamp_ms, s.end_timestamp_ms);
+                    // Force-ended speech has no end padding; add it, since the
+                    // timeline takes it off every mic interval.
+                    let end_ms = s.end_timestamp_ms + super::vad::POST_SPEECH_PAD_MS;
+                    self.speaker_timeline.add_mic_speech(s.start_timestamp_ms, end_ms);
                 }
             }
             Err(e) => warn!("Failed to flush mic VAD: {}", e),
