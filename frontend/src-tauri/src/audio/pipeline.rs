@@ -22,7 +22,7 @@ use super::speaker_source::{Attribution, SpeakerEnergyTimeline};
 /// as system audio) a 2000ms redemption keeps one VAD segment open
 /// indefinitely, withholds live transcript emission, and overruns the
 /// accumulated-speech-buffer warning threshold.
-const VAD_REDEMPTION_TIME_MS: u32 = 500;
+pub(crate) const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
 /// Even 500ms is too long a pause to wait for when speech never stops: a
 /// podcast played as system audio produced a first segment of 57 s, so the
@@ -1100,7 +1100,10 @@ impl AudioPipeline {
         match self.mic_vad.flush() {
             Ok(mic_segments) => {
                 for s in mic_segments {
-                    self.speaker_timeline.add_mic_speech(s.start_timestamp_ms, s.end_timestamp_ms);
+                    // Force-ended speech has no end padding; add it, since the
+                    // timeline takes it off every mic interval.
+                    let end_ms = s.end_timestamp_ms + super::vad::POST_SPEECH_PAD_MS;
+                    self.speaker_timeline.add_mic_speech(s.start_timestamp_ms, end_ms);
                 }
             }
             Err(e) => warn!("Failed to flush mic VAD: {}", e),

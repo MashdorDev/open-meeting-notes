@@ -18,6 +18,7 @@
 //! held down by the cap on the mic normalizer's gain.
 
 use super::recording_state::DeviceType;
+use super::pipeline::VAD_REDEMPTION_TIME_MS;
 use super::vad::{POST_SPEECH_PAD_MS, PRE_SPEECH_PAD_MS};
 use std::collections::VecDeque;
 
@@ -120,21 +121,17 @@ fn overlap(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> f64 {
     (a_end.min(b_end) - a_start.max(b_start)).max(0.0)
 }
 
-/// Speech in `[start_ms, end_ms)` without the VAD's padding: every interval
-/// it reports is at least the padding (700 ms) long, so a cough would pass
-/// any shorter threshold. Speech still in progress has only its start padded.
-fn unpadded_speech_ms(
-    intervals: &VecDeque<(f64, f64)>,
-    since: Option<f64>,
-    now_ms: f64,
-    start_ms: f64,
-    end_ms: f64,
-) -> f64 {
-    let finished: f64 = intervals
+/// The mic speech itself, without the VAD's padding: every interval it
+/// reports is at least the padding (700 ms) long, so a cough would pass any
+/// shorter threshold. Speech still in progress has only its start padded,
+/// and up to the redemption time of silence at its end not yet confirmed.
+fn unpadded(intervals: &VecDeque<(f64, f64)>, since: Option<f64>, now_ms: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+    let open = since.map(|s| (s + PRE_SPEECH_PAD_MS, now_ms - VAD_REDEMPTION_TIME_MS as f64));
+    intervals
         .iter()
-        .map(|&(s, e)| overlap(start_ms, end_ms, s + PRE_SPEECH_PAD_MS, e - POST_SPEECH_PAD_MS))
-        .sum();
-    finished + since.map_or(0.0, |s| overlap(start_ms, end_ms, s + PRE_SPEECH_PAD_MS, now_ms))
+        .map(|&(s, e)| (s + PRE_SPEECH_PAD_MS, e - POST_SPEECH_PAD_MS))
+        .chain(open)
+        .filter(|&(s, e)| e > s)
 }
 
 fn speech_share(
@@ -234,8 +231,9 @@ impl SpeakerEnergyTimeline {
         }
         let (mic_rms_in_speech, sys_rms_in_speech) = (level(mic, samples), level(sys, samples));
 
-        let mic_speech_ms =
-            unpadded_speech_ms(&self.mic_speech, mic_speech_since, self.elapsed_ms, start_ms, end_ms);
+        let mic_speech_ms: f64 = unpadded(&self.mic_speech, mic_speech_since, self.elapsed_ms)
+            .map(|(s, e)| overlap(start_ms, end_ms, s, e))
+            .sum();
         let mic_speech_share =
             speech_share(&self.mic_speech, mic_speech_since, self.elapsed_ms, start_ms, end_ms);
         let sys_speech_share =
@@ -276,10 +274,13 @@ impl SpeakerEnergyTimeline {
     /// segment put a short reply at the start of the sentence it answered,
     /// and gave the engine seconds of near-silence to invent words in.
     pub fn mic_speech_span(&self, start_ms: f64, end_ms: f64, since: Option<f64>) -> Option<(f64, f64)> {
-        let since = since.map(|s| (s, self.elapsed_ms));
-        let inside = self.mic_speech.iter().copied().chain(since).filter(|&(s, e)| overlap(start_ms, end_ms, s, e) > 0.0);
-        let (from, to) = inside.fold((f64::MAX, f64::MIN), |(a, b), (s, e)| (a.min(s), b.max(e)));
-        (from < to).then(|| (from.max(start_ms), to.min(end_ms)))
+        // Chosen by the speech itself, so the padded tail of the user's last
+        // line reaching into this segment does not pull the span back to its
+        // start; the padding is put back around what is chosen.
+        let (from, to) = unpadded(&self.mic_speech, since, self.elapsed_ms)
+            .filter(|&(s, e)| overlap(start_ms, end_ms, s, e) > 0.0)
+            .fold((f64::MAX, f64::MIN), |(a, b), (s, e)| (a.min(s), b.max(e)));
+        (from < to).then(|| ((from - PRE_SPEECH_PAD_MS).max(start_ms), (to + POST_SPEECH_PAD_MS).min(end_ms)))
     }
 
     /// Median mic/system level over the windows with computer audio in the
@@ -464,6 +465,31 @@ mod tests {
         mic_speech(&mut t, 3_650.0, 3_900.0);
         t.add_sys_speech(0.0, 8_400.0);
         assert_eq!(label(&t, 0.0, 8_400.0), SYS);
+    }
+
+    #[test]
+    fn the_tail_of_the_last_line_does_not_widen_a_reply() {
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..14 {
+            t.push_window(&tone(0.0), &tone(0.05), RATE);
+        }
+        mic_speech(&mut t, -2_000.0, -200.0); // padded end reaches 200 ms in
+        mic_speech(&mut t, 3_650.0, 4_100.0);
+        assert_eq!(t.mic_speech_span(0.0, 8_400.0, None), Some((3_350.0, 4_500.0)));
+    }
+
+    #[test]
+    fn a_cough_still_in_progress_is_not_split() {
+        // 260 ms of cough, then 240 ms of silence the mic VAD is still
+        // waiting through when the segment is cut.
+        let mut t = SpeakerEnergyTimeline::default();
+        for i in 0..20 {
+            let mic = if i == 19 { tone(0.08) } else { tone(0.0) };
+            t.push_window(&mic, &tone(0.05), RATE);
+        }
+        t.add_sys_speech(0.0, 12_000.0);
+        let since = Some(11_500.0 - PRE_SPEECH_PAD_MS);
+        assert_eq!(t.source_for(0.0, 12_000.0, since, None).0, SYS);
     }
 
     #[test]
