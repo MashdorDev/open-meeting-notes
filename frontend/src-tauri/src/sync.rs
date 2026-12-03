@@ -164,6 +164,50 @@ pub async fn sync_now<R: Runtime>(app: AppHandle<R>) -> Result<SyncCounts, Strin
     run(&app).await
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct HiddenMeeting {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    /// When the other machine deleted it, in ms; removed here TRASH_MS later.
+    pub deleted_at: i64,
+}
+
+/// Meetings deleted on another machine and hidden here until they are removed.
+#[tauri::command]
+pub async fn list_hidden_meetings(state: tauri::State<'_, AppState>) -> Result<Vec<HiddenMeeting>, String> {
+    sqlx::query_as(
+        "SELECT m.id, COALESCE(m.title, '') AS title, COALESCE(m.created_at, '') AS created_at, t.deleted_at
+         FROM sync_trash t JOIN meetings m ON m.id = t.meeting_id ORDER BY t.deleted_at DESC",
+    )
+    .fetch_all(state.db_manager.pool())
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Brings a hidden meeting back, and sends it to the server again on the
+/// next sync, stamped now, so it is newer than the delete and the other
+/// machines get it back too.
+#[tauri::command]
+pub async fn restore_hidden_meeting(state: tauri::State<'_, AppState>, meeting_id: String) -> Result<(), String> {
+    if STATUS.lock().unwrap_or_else(|e| e.into_inner()).running {
+        return Err("A sync is running; try again in a moment".into());
+    }
+    restore(state.db_manager.pool(), &meeting_id).await.map_err(|e| e.to_string())
+}
+
+async fn restore(pool: &SqlitePool, meeting_id: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let mut records = child_records(&mut tx, meeting_id).await?;
+    records.push(("meeting", meeting_id.to_string()));
+    // Forgetting the saved hashes makes the push send every record again.
+    for (kind, id) in &records {
+        forget(&mut tx, kind, id).await?;
+    }
+    sqlx::query("DELETE FROM sync_trash WHERE meeting_id = ?").bind(meeting_id).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
 /// Syncs every INTERVAL while sync is set up and nothing is recording.
 pub fn spawn_loop<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
@@ -744,6 +788,29 @@ mod tests {
     async fn apply_one(pool: &SqlitePool, record: Record) -> bool {
         let mut conn = pool.acquire().await.unwrap();
         apply(&mut conn, &record, false).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_restored_meeting_is_sent_again_newer_than_the_delete() {
+        let pool = pool().await;
+        let meeting = serde_json::json!({ "id": "meeting-9", "title": "Hub MVP", "created_at": "a", "updated_at": "b" });
+        let mut conn = pool.acquire().await.unwrap();
+        apply(&mut conn, &record("meeting", "meeting-9", meeting, 5), false).await.unwrap();
+        apply(&mut conn, &Record { deleted: true, ..record("meeting", "meeting-9", serde_json::Value::Null, 6) }, false)
+            .await
+            .unwrap();
+        drop(conn);
+        let ours = |changes: Vec<(Change, String)>| -> Vec<Change> {
+            changes.into_iter().map(|c| c.0).filter(|c| c.id == "meeting-9").collect()
+        };
+        assert!(ours(changed_records(&pool, 7).await.unwrap()).is_empty(), "hidden, so not sent");
+
+        restore(&pool, "meeting-9").await.unwrap();
+        let hidden: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_trash").fetch_one(&pool).await.unwrap();
+        assert_eq!(hidden, 0);
+        let sent = ours(changed_records(&pool, 8).await.unwrap());
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].kind, sent[0].updated_at, sent[0].deleted), ("meeting", 8, false));
     }
 
     #[tokio::test]

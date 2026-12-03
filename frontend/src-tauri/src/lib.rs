@@ -985,6 +985,8 @@ pub fn run() {
             sync::set_sync_config,
             sync::get_sync_status,
             sync::sync_now,
+            sync::list_hidden_meetings,
+            sync::restore_hidden_meeting,
             audio::stop_pass::api_stop_pass_meeting,
             // Import audio commands
             audio::import::select_and_validate_audio_command,
