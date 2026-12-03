@@ -24,6 +24,19 @@ use super::speaker_source::{Attribution, SpeakerEnergyTimeline};
 /// accumulated-speech-buffer warning threshold.
 pub(crate) const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
+/// Speech probabilities for the mic-only VAD, which only labels segments (its
+/// audio is never transcribed). Below the 0.5/0.35 the other VADs use, so a
+/// short reply said over the other side is heard: on a replayed call (a
+/// recorded meeting as system audio, 15 replies with speaker echo on the mic)
+/// 0.5 heard 12 and 0.25 heard 14, and neither added a Me line on a track of
+/// loud echo, keyboard clicks and coughs alone. The low negative matters: with
+/// 0.2 or 0.35 the two extra replies were cut before the VAD's 250 ms minimum.
+/// It ends mic speech later, which dilutes the level a reply is measured at
+/// and lengthens the mic part of a split; measured, the intervals ran 0.69 s
+/// past the reply on average (max 0.92) against 0.62 s (0.74) at 0.35.
+const MIC_VAD_POSITIVE: f32 = 0.25;
+const MIC_VAD_NEGATIVE: f32 = 0.10;
+
 /// Even 500ms is too long a pause to wait for when speech never stops: a
 /// podcast played as system audio produced a first segment of 57 s, so the
 /// live transcript stayed empty for a minute. Speech that runs this long goes
@@ -804,7 +817,12 @@ impl AudioPipeline {
         // deliberately diverge.
         let vad_processor = ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?
             .with_max_segment_ms(LIVE_MAX_SEGMENT_MS);
-        let mic_vad = ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
+        let mic_vad = ContinuousVadProcessor::with_thresholds(
+            sample_rate,
+            VAD_REDEMPTION_TIME_MS,
+            MIC_VAD_POSITIVE,
+            MIC_VAD_NEGATIVE,
+        )?;
         let sys_vad = ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         info!(
             "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms)",

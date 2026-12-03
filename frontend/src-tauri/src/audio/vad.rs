@@ -49,6 +49,12 @@ const CUT_SEARCH_SAMPLES: usize = VAD_SAMPLE_RATE as usize * 3;
 
 impl ContinuousVadProcessor {
     pub fn new(input_sample_rate: u32, redemption_time_ms: u32) -> Result<Self> {
+        Self::with_thresholds(input_sample_rate, redemption_time_ms, 0.50, 0.35)
+    }
+
+    /// `positive`: speech probability that starts speech; `negative`: below
+    /// which it can end.
+    pub fn with_thresholds(input_sample_rate: u32, redemption_time_ms: u32, positive: f32, negative: f32) -> Result<Self> {
         crate::ensure_onnx_runtime_available()?;
 
         // Use STRICT settings to prevent silence from reaching Whisper
@@ -58,8 +64,8 @@ impl ContinuousVadProcessor {
         // CONTINUOUS SPEECH FIX: Tuned for capturing complete 5+ second utterances
         // Previous: 0.55/0.40 with 400ms redemption was fragmenting speech into 40ms segments
         // New: More lenient thresholds + longer redemption for continuous speech
-        config.positive_speech_threshold = 0.50;  // Silero default - good for continuous speech
-        config.negative_speech_threshold = 0.35;  // Silero default - allows natural pauses
+        config.positive_speech_threshold = positive;
+        config.negative_speech_threshold = negative;
 
         // Use the caller's redemption time without additional capping. The batch
         // paths (`import.rs`, `retranscription.rs`) pass 2000ms to bridge natural
