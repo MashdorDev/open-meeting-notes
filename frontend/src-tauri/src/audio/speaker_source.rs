@@ -58,6 +58,15 @@ const MIN_OVERLAP_SYS_SPEECH_SHARE: f64 = 0.2;
 /// a ratio under 0.01 and replies 0.035 to 0.06 against 0.07 to 0.13.
 const ECHO_MARGIN: f64 = 4.0;
 
+/// With the other side not talking, the mic must be at least this share of
+/// the system level while it speaks (6 dB under) to be the user's.
+const MIC_OVER_QUIET_SIDE: f64 = 0.5;
+
+/// A stretch of mic speech with less than this inside a split segment (the
+/// end of the previous sentence crossing its start, a blip) is not sent on
+/// its own: short clips are where the engine invents words.
+const MIN_RUN_MS: f64 = 200.0;
+
 /// Pause, in ms, below which two stretches of mic speech in a split are sent
 /// to transcription together, as one sentence.
 const RUN_GAP_MS: f64 = 1_000.0;
@@ -272,7 +281,15 @@ impl SpeakerEnergyTimeline {
                 // The other side is not talking (music, a video's background)
                 // while the user is: seen live (2026-12-02), a sentence said
                 // over a video at the same level went to the other side.
-                || (sys_speech_share < MIN_OVERLAP_SYS_SPEECH_SHARE && mic_is_user))
+                // The echo must be measured and the mic close to the system
+                // level, since the system VAD (0.5) misses speech under music
+                // that the mic VAD (0.25) hears in the echo.
+                || (sys_speech_share < MIN_OVERLAP_SYS_SPEECH_SHARE
+                    && mic_rms_in_speech >= sys_rms_in_speech * MIC_OVER_QUIET_SIDE
+                    && mic_rms_in_speech >= MIN_REPLY_MIC_RMS
+                    && self.echo_ratio(end_ms).is_some_and(|echo| {
+                        mic_rms_in_speech >= sys_rms_in_speech * echo * ECHO_MARGIN
+                    })))
         {
             Attribution::Single(DeviceType::Microphone)
         } else {
@@ -303,6 +320,7 @@ impl SpeakerEnergyTimeline {
             }
         }
         runs.into_iter()
+            .filter(|&(s, e)| overlap(start_ms, end_ms, s, e) >= MIN_RUN_MS)
             .map(|(s, e)| ((s - PRE_SPEECH_PAD_MS).max(start_ms), (e + POST_SPEECH_PAD_MS).min(end_ms)))
             .collect()
     }
@@ -558,6 +576,46 @@ mod tests {
         }
         mic_speech(&mut t, 12_100.0, 14_300.0);
         assert_eq!(label(&t, 12_000.0, 14_400.0), SYS);
+    }
+
+    #[test]
+    fn echo_of_a_loud_video_with_missed_speech_stays_system() {
+        // Clean echo measured earlier, then a loud passage whose speech the
+        // system VAD missed under music: the residue passes the echo margin
+        // but is far below the system level.
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..20 {
+            t.push_window(&tone(0.001), &tone(0.1), RATE);
+        }
+        for _ in 0..4 {
+            t.push_window(&tone(0.016), &tone(0.2), RATE);
+        }
+        t.add_sys_speech(0.0, 12_000.0);
+        mic_speech(&mut t, 12_100.0, 14_300.0);
+        assert_eq!(label(&t, 12_000.0, 14_400.0), SYS);
+    }
+
+    #[test]
+    fn without_an_echo_measurement_a_level_mic_over_a_silent_side_stays_system() {
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..4 {
+            t.push_window(&tone(0.041), &tone(0.044), RATE);
+        }
+        mic_speech(&mut t, 100.0, 2_300.0);
+        assert_eq!(label(&t, 0.0, 2_400.0), SYS);
+    }
+
+    #[test]
+    fn the_edge_of_the_last_sentence_is_not_sent_on_its_own() {
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..16 {
+            t.push_window(&tone(0.0), &tone(0.05), RATE);
+        }
+        mic_speech(&mut t, -2_000.0, 50.0); // ends 50 ms into the segment
+        mic_speech(&mut t, 4_000.0, 4_600.0);
+        mic_speech(&mut t, 8_000.0, 8_150.0); // a 150 ms blip
+        let since = None;
+        assert_eq!(t.mic_speech_runs(0.0, 9_600.0, since), vec![(3_700.0, 5_000.0)]);
     }
 
     #[test]
