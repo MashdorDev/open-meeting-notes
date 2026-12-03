@@ -104,6 +104,11 @@ export function SyncSettings() {
     }
   };
 
+  // A background sync can remove a hidden meeting or bring it back.
+  useEffect(() => {
+    refreshHidden();
+  }, [status?.last_sync]);
+
   const running = busy || !!status?.running;
   const dirty = config.server_url !== saved.server_url || config.token !== saved.token;
 
@@ -152,7 +157,8 @@ export function SyncSettings() {
         <div className="mx-1 max-w-xl">
           <Label className="block text-sm font-medium text-gray-700 mb-1">Deleted on another machine</Label>
           <p className="mb-2 text-xs text-gray-500">
-            Hidden here, and removed {TRASH_DAYS} days after they were deleted. Restore one to keep it on every machine.
+            Hidden here, and removed by the first sync {TRASH_DAYS} days after they were deleted. Restore one to keep it on every
+            machine.
           </p>
           <ul className="divide-y divide-gray-100 rounded-md border border-gray-200">
             {hidden.map((m) => {
@@ -163,7 +169,11 @@ export function SyncSettings() {
                     <p className="truncate text-sm text-gray-800">{m.title || 'Untitled meeting'}</p>
                     <p className="text-xs text-gray-500">
                       {m.created_at ? `${new Date(m.created_at).toLocaleDateString()} · ` : ''}
-                      removed in {daysLeft === 1 ? '1 day' : `${daysLeft} days`}
+                      {!saved.server_url
+                        ? 'kept while sync is off'
+                        : daysLeft === 0
+                          ? 'removed at the next sync'
+                          : `removed in ${daysLeft === 1 ? '1 day' : `${daysLeft} days`}`}
                     </p>
                   </div>
                   <Button size="sm" variant="outline" onClick={() => restore(m)} disabled={running}>
