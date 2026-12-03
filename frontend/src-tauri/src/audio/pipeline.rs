@@ -29,7 +29,11 @@ pub(crate) const VAD_REDEMPTION_TIME_MS: u32 = 500;
 /// short reply said over the other side is heard: on a replayed call (a
 /// recorded meeting as system audio, 15 replies with speaker echo on the mic)
 /// 0.5 heard 12 and 0.25 heard 14, and neither added a Me line on a track of
-/// loud echo, keyboard clicks and coughs alone.
+/// loud echo, keyboard clicks and coughs alone. The low negative matters: with
+/// 0.2 or 0.35 the two extra replies were cut before the VAD's 250 ms minimum.
+/// It ends mic speech later, which dilutes the level a reply is measured at
+/// and lengthens the mic part of a split; measured, the intervals ran 0.69 s
+/// past the reply on average (max 0.92) against 0.62 s (0.74) at 0.35.
 const MIC_VAD_POSITIVE: f32 = 0.25;
 const MIC_VAD_NEGATIVE: f32 = 0.10;
 
