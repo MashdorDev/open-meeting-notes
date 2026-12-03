@@ -977,24 +977,22 @@ impl AudioPipeline {
             evidence.sys_rms_in_speech
         );
 
-        let parts = match attribution {
+        let parts: Vec<(DeviceType, f64, Vec<f32>)> = match attribution {
             Attribution::Single(source) => vec![(source, start_ms, segment.samples)],
-            Attribution::Split => [DeviceType::Microphone, DeviceType::System]
-                .into_iter()
-                .filter_map(|source| {
-                    let (from_ms, to_ms) = match source {
-                        DeviceType::Microphone => self
+            Attribution::Split => {
+                let mic_runs = self.speaker_timeline.mic_speech_runs(start_ms, end_ms, mic_speech_since);
+                mic_runs
+                    .into_iter()
+                    .map(|run| (DeviceType::Microphone, run))
+                    .chain(std::iter::once((DeviceType::System, (start_ms, end_ms))))
+                    .filter_map(|(source, (from_ms, to_ms))| {
+                        let raw = self
                             .speaker_timeline
-                            .mic_speech_span(start_ms, end_ms, mic_speech_since)
-                            .unwrap_or((start_ms, end_ms)),
-                        DeviceType::System => (start_ms, end_ms),
-                    };
-                    let raw = self
-                        .speaker_timeline
-                        .channel_audio(&source, from_ms, to_ms, self.sample_rate)?;
-                    Some((source, from_ms, ContinuousVadProcessor::resample_rate_to_16k(&raw, self.sample_rate)))
-                })
-                .collect(),
+                            .channel_audio(&source, from_ms, to_ms, self.sample_rate)?;
+                        Some((source, from_ms, ContinuousVadProcessor::resample_rate_to_16k(&raw, self.sample_rate)))
+                    })
+                    .collect()
+            }
         };
 
         for (source, part_start_ms, samples) in parts {

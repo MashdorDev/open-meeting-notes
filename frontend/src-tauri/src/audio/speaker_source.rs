@@ -58,6 +58,10 @@ const MIN_OVERLAP_SYS_SPEECH_SHARE: f64 = 0.2;
 /// a ratio under 0.01 and replies 0.035 to 0.06 against 0.07 to 0.13.
 const ECHO_MARGIN: f64 = 4.0;
 
+/// Pause, in ms, below which two stretches of mic speech in a split are sent
+/// to transcription together, as one sentence.
+const RUN_GAP_MS: f64 = 1_000.0;
+
 /// Floor for that case (about -40 dBFS), below anything said into the mic.
 const MIN_REPLY_MIC_RMS: f64 = 0.01;
 
@@ -248,19 +252,27 @@ impl SpeakerEnergyTimeline {
             mic_rms_in_speech,
             sys_rms_in_speech,
         };
+        // Mic speech that is the local user, not speaker echo: louder than the
+        // system channel, or well above the echo the mic carries.
+        let mic_is_user = mic_rms_in_speech >= sys_rms_in_speech
+            || (mic_rms_in_speech >= MIN_REPLY_MIC_RMS
+                && self.echo_ratio(end_ms).is_some_and(|echo| {
+                    mic_rms_in_speech >= sys_rms_in_speech * echo * ECHO_MARGIN
+                }));
         let both_spoke = system_active
             && mic_speech_ms >= MIN_OVERLAP_MIC_SPEECH_MS
             && sys_speech_share >= MIN_OVERLAP_SYS_SPEECH_SHARE
-            && (mic_rms_in_speech >= sys_rms_in_speech
-                || (mic_rms_in_speech >= MIN_REPLY_MIC_RMS
-                    && self.echo_ratio(end_ms).is_some_and(|echo| {
-                        mic_rms_in_speech >= sys_rms_in_speech * echo * ECHO_MARGIN
-                    })))
+            && mic_is_user
             && self.covers(start_ms);
         let attribution = if both_spoke {
             Attribution::Split
         } else if mic_speech_share >= MIN_MIC_SPEECH_SHARE
-            && (!system_active || mic_rms_in_speech >= sys_rms_in_speech * MIC_DOMINANCE)
+            && (!system_active
+                || mic_rms_in_speech >= sys_rms_in_speech * MIC_DOMINANCE
+                // The other side is not talking (music, a video's background)
+                // while the user is: seen live (2026-12-02), a sentence said
+                // over a video at the same level went to the other side.
+                || (sys_speech_share < MIN_OVERLAP_SYS_SPEECH_SHARE && mic_is_user))
         {
             Attribution::Single(DeviceType::Microphone)
         } else {
@@ -269,18 +281,30 @@ impl SpeakerEnergyTimeline {
         (attribution, evidence)
     }
 
-    /// From the first to the last mic speech inside `[start_ms, end_ms)`, so
-    /// the mic part of a split is the reply alone: transcribing the whole
-    /// segment put a short reply at the start of the sentence it answered,
-    /// and gave the engine seconds of near-silence to invent words in.
-    pub fn mic_speech_span(&self, start_ms: f64, end_ms: f64, since: Option<f64>) -> Option<(f64, f64)> {
+    /// The stretches of mic speech inside `[start_ms, end_ms)`, each with its
+    /// padding, for the mic parts of a split. Each goes to transcription on
+    /// its own: one clip from the first reply to the last put a short reply
+    /// at the start of the sentence it answered, and two replies 5 s apart in
+    /// one clip came back as only the first (seen live, 2026-12-02). Pauses
+    /// shorter than `RUN_GAP_MS` stay inside one stretch.
+    pub fn mic_speech_runs(&self, start_ms: f64, end_ms: f64, since: Option<f64>) -> Vec<(f64, f64)> {
         // Chosen by the speech itself, so the padded tail of the user's last
-        // line reaching into this segment does not pull the span back to its
-        // start; the padding is put back around what is chosen.
-        let (from, to) = unpadded(&self.mic_speech, since, self.elapsed_ms)
+        // line reaching into this segment does not add a stretch; the padding
+        // is put back around what is chosen.
+        let mut speech: Vec<(f64, f64)> = unpadded(&self.mic_speech, since, self.elapsed_ms)
             .filter(|&(s, e)| overlap(start_ms, end_ms, s, e) > 0.0)
-            .fold((f64::MAX, f64::MIN), |(a, b), (s, e)| (a.min(s), b.max(e)));
-        (from < to).then(|| ((from - PRE_SPEECH_PAD_MS).max(start_ms), (to + POST_SPEECH_PAD_MS).min(end_ms)))
+            .collect();
+        speech.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut runs: Vec<(f64, f64)> = Vec::new();
+        for (s, e) in speech {
+            match runs.last_mut() {
+                Some(last) if s - last.1 < RUN_GAP_MS => last.1 = last.1.max(e),
+                _ => runs.push((s, e)),
+            }
+        }
+        runs.into_iter()
+            .map(|(s, e)| ((s - PRE_SPEECH_PAD_MS).max(start_ms), (e + POST_SPEECH_PAD_MS).min(end_ms)))
+            .collect()
     }
 
     /// Median mic/system level over the windows with computer audio in the
@@ -451,7 +475,7 @@ mod tests {
         t.add_sys_speech(0.0, 8_400.0);
         assert_eq!(label(&t, 0.0, 8_400.0), Attribution::Split);
         // The mic part is the reply, not the whole segment.
-        assert_eq!(t.mic_speech_span(0.0, 8_400.0, None), Some((3_350.0, 4_500.0)));
+        assert_eq!(t.mic_speech_runs(0.0, 8_400.0, None), vec![(3_350.0, 4_500.0)]);
     }
 
     #[test]
@@ -475,7 +499,7 @@ mod tests {
         }
         mic_speech(&mut t, -2_000.0, -200.0); // padded end reaches 200 ms in
         mic_speech(&mut t, 3_650.0, 4_100.0);
-        assert_eq!(t.mic_speech_span(0.0, 8_400.0, None), Some((3_350.0, 4_500.0)));
+        assert_eq!(t.mic_speech_runs(0.0, 8_400.0, None), vec![(3_350.0, 4_500.0)]);
     }
 
     #[test]
@@ -490,6 +514,50 @@ mod tests {
         t.add_sys_speech(0.0, 12_000.0);
         let since = Some(11_500.0 - PRE_SPEECH_PAD_MS);
         assert_eq!(t.source_for(0.0, 12_000.0, since, None).0, SYS);
+    }
+
+    #[test]
+    fn replies_seconds_apart_are_sent_on_their_own() {
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..16 {
+            t.push_window(&tone(0.0), &tone(0.05), RATE);
+        }
+        mic_speech(&mut t, 1_000.0, 2_000.0);
+        mic_speech(&mut t, 2_500.0, 3_000.0); // a short pause: same sentence
+        mic_speech(&mut t, 7_000.0, 7_600.0);
+        assert_eq!(
+            t.mic_speech_runs(0.0, 9_600.0, None),
+            vec![(700.0, 3_400.0), (6_700.0, 8_000.0)]
+        );
+    }
+
+    #[test]
+    fn talking_over_a_video_with_no_speech_is_mic() {
+        // Seen live: Dor's sentence at 0.041 while a video played music or
+        // background at 0.044 with no speech in it, after a while of
+        // listening with no echo on the mic.
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..20 {
+            t.push_window(&tone(0.0005), &tone(0.08), RATE);
+        }
+        for _ in 0..4 {
+            t.push_window(&tone(0.041), &tone(0.044), RATE);
+        }
+        t.add_sys_speech(0.0, 12_000.0);
+        mic_speech(&mut t, 12_100.0, 14_300.0);
+        assert_eq!(label(&t, 12_000.0, 14_400.0), MIC);
+    }
+
+    #[test]
+    fn echo_heard_as_speech_without_remote_speech_stays_system() {
+        // Loud desk speakers: the mic carries 0.04 of the system's 0.044, and
+        // the system VAD missed the speech in it.
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..24 {
+            t.push_window(&tone(0.04), &tone(0.044), RATE);
+        }
+        mic_speech(&mut t, 12_100.0, 14_300.0);
+        assert_eq!(label(&t, 12_000.0, 14_400.0), SYS);
     }
 
     #[test]
