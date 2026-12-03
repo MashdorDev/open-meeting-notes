@@ -208,6 +208,8 @@ async fn run<R: Runtime>(app: &AppHandle<R>) -> Result<SyncCounts, String> {
                 status.last_pushed = counts.pushed;
                 status.last_error = None;
             }
+            // Not a failure: the next sync after the recording carries on.
+            Err(e) if e.ends_with(STOPPED_FOR_RECORDING) => info!("Sync: {e}"),
             Err(e) => {
                 warn!("Sync failed: {e}");
                 status.last_error = Some(e.clone());
@@ -236,9 +238,11 @@ async fn sync(pool: &SqlitePool, config: &SyncConfig, recordings: &std::path::Pa
     Ok(SyncCounts { pulled: purged + pulled + refused + arrived, pushed })
 }
 
+const STOPPED_FOR_RECORDING: &str = "stopped: a recording started";
+
 pub(crate) fn bail_if_recording() -> anyhow::Result<()> {
     if crate::audio::recording_commands::is_recording() {
-        anyhow::bail!("stopped: a recording started");
+        anyhow::bail!(STOPPED_FOR_RECORDING);
     }
     Ok(())
 }
