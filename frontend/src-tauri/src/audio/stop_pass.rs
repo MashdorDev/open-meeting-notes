@@ -28,7 +28,8 @@ const INT8_MODEL: &str = "parakeet-tdt-0.6b-v3-int8";
 const MAX_WORD_DISTANCE_SECONDS: f64 = 5.0;
 
 /// Starts the stop pass for a saved meeting without waiting for it. Runs only
-/// when the transcript provider is Parakeet. Skipped when a retranscription
+/// when the transcript provider is Parakeet, and not on a call where both the
+/// mic and the call audio have lines (see `has_both_sources`). Skipped when a retranscription
 /// is running; holds the retranscription guard, so a retranscription the
 /// user starts meanwhile is refused.
 pub fn spawn<R: Runtime>(app: AppHandle<R>, pool: SqlitePool, meeting_id: String, folder_path: String) {
@@ -43,6 +44,14 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>, pool: SqlitePool, meeting_id: String
                 warn!("Stop pass for {meeting_id}: skipped, could not read the transcript provider: {e}");
                 return;
             }
+        }
+        match has_both_sources(&pool, &meeting_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                info!("Stop pass for {meeting_id}: skipped, the mic and call audio were transcribed separately");
+                return;
+            }
+            Err(e) => warn!("Stop pass for {meeting_id}: could not read line sources, running anyway: {e}"),
         }
         let Ok(_guard) = RetranscriptionGuard::acquire_for_stop_pass() else {
             info!("Stop pass for {meeting_id}: skipped, a retranscription is running");
@@ -180,6 +189,21 @@ async fn uses_parakeet(pool: &SqlitePool) -> Result<bool> {
             .fetch_optional(pool)
             .await?;
     Ok(provider.as_deref() == Some("parakeet"))
+}
+
+/// True when the meeting has lines from both the mic and the call audio. The
+/// live pass transcribed each side on its own there, while the stop pass
+/// hears the mix, where the louder side covers the other: on a 87-min call
+/// (2 Dec) it took 27 min and the call side went from 6.3% to 6.5% word error
+/// against Google's transcript, with full precision only 0.6 points better.
+async fn has_both_sources(pool: &SqlitePool, meeting_id: &str) -> Result<bool> {
+    let sources: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT speaker) FROM transcripts WHERE meeting_id = ? AND speaker IN ('mic', 'system')",
+    )
+    .bind(meeting_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(sources == 2)
 }
 
 async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path, fixes: &[WordFix]) -> Result<usize> {
@@ -580,5 +604,22 @@ mod tests {
         ];
         let words = vec![word("say", 780.0), word("Holy", 793.0), word("land.", 793.3), word("He's", 794.0)];
         assert_eq!(texts(&assign_words(&spans, words)), vec![vec!["say"], vec!["Holy", "land."], vec!["He's"]]);
+    }
+
+    #[tokio::test]
+    async fn only_a_meeting_with_lines_from_both_sides_counts_as_a_call() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE transcripts (meeting_id TEXT, speaker TEXT)").execute(&pool).await.unwrap();
+        for (meeting, speaker) in [("call", "mic"), ("call", "system"), ("call", "mic"), ("room", "mic"), ("room", "mic"), ("old", "")] {
+            sqlx::query("INSERT INTO transcripts VALUES (?, ?)").bind(meeting).bind(speaker).execute(&pool).await.unwrap();
+        }
+        assert!(has_both_sources(&pool, "call").await.unwrap());
+        assert!(!has_both_sources(&pool, "room").await.unwrap());
+        assert!(!has_both_sources(&pool, "old").await.unwrap());
+        assert!(!has_both_sources(&pool, "missing").await.unwrap());
     }
 }
