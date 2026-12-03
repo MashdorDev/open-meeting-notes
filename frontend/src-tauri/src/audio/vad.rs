@@ -18,6 +18,10 @@ pub struct SpeechSegment {
 }
 
 /// Processes audio in 30ms chunks but returns complete speech segments
+/// Context added before and after each stretch of speech the VAD reports.
+pub(crate) const PRE_SPEECH_PAD_MS: f64 = 300.0;
+pub(crate) const POST_SPEECH_PAD_MS: f64 = 400.0;
+
 pub struct ContinuousVadProcessor {
     session: VadSession,
     chunk_size: usize,
@@ -63,8 +67,8 @@ impl ContinuousVadProcessor {
         // latency. The live path also caps segment length (`with_max_segment_ms`)
         // so speech without any qualifying silence still goes out.
         config.redemption_time = Duration::from_millis(redemption_time_ms as u64);
-        config.pre_speech_pad = Duration::from_millis(300);   // Pre-speech padding for context
-        config.post_speech_pad = Duration::from_millis(400);  // Increased: more context at end
+        config.pre_speech_pad = Duration::from_millis(PRE_SPEECH_PAD_MS as u64);
+        config.post_speech_pad = Duration::from_millis(POST_SPEECH_PAD_MS as u64);
 
         // CRITICAL FIX: Increased min_speech_time to prevent tiny 40ms fragments
         // Previous: 100ms allowed too-short segments that Whisper rejects

@@ -18,6 +18,7 @@
 //! held down by the cap on the mic normalizer's gain.
 
 use super::recording_state::DeviceType;
+use super::vad::{POST_SPEECH_PAD_MS, PRE_SPEECH_PAD_MS};
 use std::collections::VecDeque;
 
 /// System audio wins unless the mic is at least this many times louder (6 dB).
@@ -32,7 +33,7 @@ const SYSTEM_SILENCE_RMS: f64 = 0.003;
 /// local user's.
 const MIN_MIC_SPEECH_SHARE: f64 = 0.5;
 
-/// Mic speech, in ms, above which a segment with active system audio is
+/// Mic speech, in ms and without the VAD's padding, above which a segment with active system audio is
 /// treated as both sides talking, as long as the mic is not quieter than the
 /// system channel while the mic hears speech (quieter mic speech is speaker
 /// echo, not the local user). Comparing over the whole segment would count
@@ -119,7 +120,24 @@ fn overlap(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> f64 {
     (a_end.min(b_end) - a_start.max(b_start)).max(0.0)
 }
 
-fn speech_ms(
+/// Speech in `[start_ms, end_ms)` without the VAD's padding: every interval
+/// it reports is at least the padding (700 ms) long, so a cough would pass
+/// any shorter threshold. Speech still in progress has only its start padded.
+fn unpadded_speech_ms(
+    intervals: &VecDeque<(f64, f64)>,
+    since: Option<f64>,
+    now_ms: f64,
+    start_ms: f64,
+    end_ms: f64,
+) -> f64 {
+    let finished: f64 = intervals
+        .iter()
+        .map(|&(s, e)| overlap(start_ms, end_ms, s + PRE_SPEECH_PAD_MS, e - POST_SPEECH_PAD_MS))
+        .sum();
+    finished + since.map_or(0.0, |s| overlap(start_ms, end_ms, s + PRE_SPEECH_PAD_MS, now_ms))
+}
+
+fn speech_share(
     intervals: &VecDeque<(f64, f64)>,
     since: Option<f64>,
     now_ms: f64,
@@ -130,19 +148,8 @@ fn speech_ms(
     if let Some(since) = since {
         speech_ms += overlap(start_ms, end_ms, since, now_ms);
     }
-    speech_ms
-}
-
-fn speech_share(
-    intervals: &VecDeque<(f64, f64)>,
-    since: Option<f64>,
-    now_ms: f64,
-    start_ms: f64,
-    end_ms: f64,
-) -> f64 {
     let duration = end_ms - start_ms;
-    let speech = speech_ms(intervals, since, now_ms, start_ms, end_ms);
-    if duration > 0.0 { (speech / duration).min(1.0) } else { 0.0 }
+    if duration > 0.0 { (speech_ms / duration).min(1.0) } else { 0.0 }
 }
 
 impl SpeakerEnergyTimeline {
@@ -227,7 +234,8 @@ impl SpeakerEnergyTimeline {
         }
         let (mic_rms_in_speech, sys_rms_in_speech) = (level(mic, samples), level(sys, samples));
 
-        let mic_speech_ms = speech_ms(&self.mic_speech, mic_speech_since, self.elapsed_ms, start_ms, end_ms);
+        let mic_speech_ms =
+            unpadded_speech_ms(&self.mic_speech, mic_speech_since, self.elapsed_ms, start_ms, end_ms);
         let mic_speech_share =
             speech_share(&self.mic_speech, mic_speech_since, self.elapsed_ms, start_ms, end_ms);
         let sys_speech_share =
@@ -261,6 +269,17 @@ impl SpeakerEnergyTimeline {
             Attribution::Single(DeviceType::System)
         };
         (attribution, evidence)
+    }
+
+    /// From the first to the last mic speech inside `[start_ms, end_ms)`, so
+    /// the mic part of a split is the reply alone: transcribing the whole
+    /// segment put a short reply at the start of the sentence it answered,
+    /// and gave the engine seconds of near-silence to invent words in.
+    pub fn mic_speech_span(&self, start_ms: f64, end_ms: f64, since: Option<f64>) -> Option<(f64, f64)> {
+        let since = since.map(|s| (s, self.elapsed_ms));
+        let inside = self.mic_speech.iter().copied().chain(since).filter(|&(s, e)| overlap(start_ms, end_ms, s, e) > 0.0);
+        let (from, to) = inside.fold((f64::MAX, f64::MIN), |(a, b), (s, e)| (a.min(s), b.max(e)));
+        (from < to).then(|| (from.max(start_ms), to.min(end_ms)))
     }
 
     /// Median mic/system level over the windows with computer audio in the
@@ -351,6 +370,11 @@ mod tests {
         (0..WINDOW).map(|i| if i % 2 == 0 { level } else { -level }).collect()
     }
 
+    /// Mic speech from `start` to `end`, padded the way the VAD reports it.
+    fn mic_speech(t: &mut SpeakerEnergyTimeline, start: f64, end: f64) {
+        t.add_mic_speech(start - PRE_SPEECH_PAD_MS, end + POST_SPEECH_PAD_MS);
+    }
+
     fn label(t: &SpeakerEnergyTimeline, start: f64, end: f64) -> Attribution {
         t.source_for(start, end, None, None).0
     }
@@ -362,7 +386,7 @@ mod tests {
     fn local_speech_with_silent_system_is_mic() {
         let mut t = SpeakerEnergyTimeline::default();
         t.push_window(&tone(0.1), &tone(0.0), RATE);
-        t.add_mic_speech(0.0, 600.0);
+        mic_speech(&mut t, 0.0, 600.0);
         assert_eq!(label(&t, 0.0, 600.0), MIC);
     }
 
@@ -379,7 +403,7 @@ mod tests {
         // Speaker echo the mic VAD hears as speech, quieter than the system channel.
         let mut t = SpeakerEnergyTimeline::default();
         t.push_window(&tone(0.05), &tone(0.1), RATE);
-        t.add_mic_speech(0.0, 600.0);
+        mic_speech(&mut t, 0.0, 600.0);
         assert_eq!(label(&t, 0.0, 600.0), SYS);
     }
 
@@ -388,7 +412,7 @@ mod tests {
         // Dor talks over a video: the mic is louder and carries speech.
         let mut t = SpeakerEnergyTimeline::default();
         t.push_window(&tone(0.09), &tone(0.025), RATE);
-        t.add_mic_speech(0.0, 600.0);
+        mic_speech(&mut t, 0.0, 600.0);
         t.add_sys_speech(0.0, 600.0);
         assert_eq!(label(&t, 0.0, 600.0), Attribution::Split);
     }
@@ -398,7 +422,7 @@ mod tests {
         // The other side is unmuted with a fan running: audible, but not speech.
         let mut t = SpeakerEnergyTimeline::default();
         t.push_window(&tone(0.09), &tone(0.006), RATE);
-        t.add_mic_speech(0.0, 600.0);
+        mic_speech(&mut t, 0.0, 600.0);
         assert_eq!(label(&t, 0.0, 600.0), MIC);
     }
 
@@ -408,7 +432,7 @@ mod tests {
         for _ in 0..5 {
             t.push_window(&tone(0.06), &tone(0.04), RATE);
         }
-        t.add_mic_speech(0.0, 800.0); // 800 of 3000 ms
+        mic_speech(&mut t, 0.0, 800.0); // 800 of 3000 ms
         t.add_sys_speech(0.0, 3000.0);
         assert_eq!(label(&t, 0.0, 3000.0), Attribution::Split);
     }
@@ -416,25 +440,28 @@ mod tests {
     #[test]
     fn a_short_reply_in_a_long_remote_sentence_is_split() {
         // Seen live (2026-12-02): "yeah" for 450 ms inside 8.4 s of the other
-        // side talking, about 5% of the segment.
+        // side talking. 
         let mut t = SpeakerEnergyTimeline::default();
         for i in 0..14 {
             let mic = if i == 6 { tone(0.08) } else { tone(0.0) };
             t.push_window(&mic, &tone(0.05), RATE);
         }
-        t.add_mic_speech(3_650.0, 4_100.0);
+        mic_speech(&mut t, 3_650.0, 4_100.0);
         t.add_sys_speech(0.0, 8_400.0);
         assert_eq!(label(&t, 0.0, 8_400.0), Attribution::Split);
+        // The mic part is the reply, not the whole segment.
+        assert_eq!(t.mic_speech_span(0.0, 8_400.0, None), Some((3_350.0, 4_500.0)));
     }
 
     #[test]
-    fn a_mic_blip_under_300_ms_is_not_split() {
+    fn a_cough_is_not_split() {
+        // 250 ms of mic "speech", the shortest the VAD reports.
         let mut t = SpeakerEnergyTimeline::default();
         for i in 0..14 {
             let mic = if i == 6 { tone(0.08) } else { tone(0.0) };
             t.push_window(&mic, &tone(0.05), RATE);
         }
-        t.add_mic_speech(3_650.0, 3_900.0);
+        mic_speech(&mut t, 3_650.0, 3_900.0);
         t.add_sys_speech(0.0, 8_400.0);
         assert_eq!(label(&t, 0.0, 8_400.0), SYS);
     }
@@ -462,7 +489,7 @@ mod tests {
             let mic = if i < 4 { tone(0.09) } else { tone(0.0) };
             t.push_window(&mic, &tone(0.06), RATE);
         }
-        t.add_mic_speech(0.0, 2400.0);
+        mic_speech(&mut t, 0.0, 2400.0);
         t.add_sys_speech(0.0, 6000.0);
         let (attribution, evidence) = t.source_for(0.0, 6000.0, None, None);
         assert!(evidence.mic_rms < evidence.sys_rms);
@@ -471,12 +498,12 @@ mod tests {
 
     #[test]
     fn a_short_interjection_is_not_averaged_with_silence() {
-        // "yeah, exactly": 500 ms at 0.09 over a video at 0.06, inside two
-        // 600 ms windows.
+        // "yeah, exactly": 500 ms at 0.1 over a video at 0.06, inside two
+        // 600 ms windows. The level is measured over the padded 1.2 s.
         let mut t = SpeakerEnergyTimeline::default();
         let mut speech = vec![0.0f32; WINDOW];
         for (i, s) in speech.iter_mut().enumerate().skip(WINDOW / 2) {
-            *s = if i % 2 == 0 { 0.09 } else { -0.09 };
+            *s = if i % 2 == 0 { 0.1 } else { -0.1 };
         }
         t.push_window(&speech, &tone(0.06), RATE);
         let mut rest = vec![0.0f32; WINDOW];
@@ -487,7 +514,7 @@ mod tests {
         for _ in 0..2 {
             t.push_window(&tone(0.0), &tone(0.06), RATE);
         }
-        t.add_mic_speech(300.0, 800.0); // 500 of 2400 ms
+        mic_speech(&mut t, 300.0, 800.0); // 500 of 2400 ms
         t.add_sys_speech(0.0, 2400.0);
         let (attribution, evidence) = t.source_for(0.0, 2400.0, None, None);
         assert!(evidence.mic_rms_in_speech > evidence.sys_rms_in_speech);
@@ -504,7 +531,7 @@ mod tests {
         for _ in 0..4 {
             t.push_window(&tone(mic), &tone(0.12), RATE);
         }
-        t.add_mic_speech(12_000.0, 13_500.0);
+        mic_speech(&mut t, 12_000.0, 13_500.0);
         t.add_sys_speech(0.0, 14_400.0);
         label(&t, 12_000.0, 14_400.0)
     }
@@ -532,7 +559,7 @@ mod tests {
         for _ in 0..4 {
             t.push_window(&tone(0.045), &tone(0.12), RATE);
         }
-        t.add_mic_speech(0.0, 1500.0);
+        mic_speech(&mut t, 0.0, 1500.0);
         t.add_sys_speech(0.0, 2400.0);
         assert_eq!(label(&t, 0.0, 2400.0), SYS);
     }
@@ -543,7 +570,7 @@ mod tests {
         for _ in 0..200 {
             t.push_window(&tone(0.09), &tone(0.025), RATE);
         }
-        t.add_mic_speech(0.0, 120_000.0);
+        mic_speech(&mut t, 0.0, 120_000.0);
         t.add_sys_speech(0.0, 120_000.0);
         assert!(t.channel_audio(&DeviceType::Microphone, 0.0, 600.0, RATE).is_none());
         assert_ne!(label(&t, 0.0, 600.0), Attribution::Split);
@@ -555,7 +582,7 @@ mod tests {
         for _ in 0..5 {
             t.push_window(&tone(0.1), &tone(0.0), RATE);
         }
-        t.add_mic_speech(0.0, 600.0); // 600 of 3000 ms
+        mic_speech(&mut t, 0.0, 600.0); // 600 of 3000 ms
         assert_eq!(label(&t, 0.0, 3000.0), SYS);
     }
 
@@ -572,7 +599,7 @@ mod tests {
         let mut t = SpeakerEnergyTimeline::default();
         t.push_window(&tone(0.1), &tone(0.0), RATE); // 0-600: local
         t.push_window(&tone(0.01), &tone(0.1), RATE); // 600-1200: remote
-        t.add_mic_speech(0.0, 600.0);
+        mic_speech(&mut t, 0.0, 600.0);
         assert_eq!(label(&t, 100.0, 500.0), MIC);
         assert_eq!(label(&t, 700.0, 1100.0), SYS);
     }
@@ -614,7 +641,7 @@ mod tests {
         let mut t = SpeakerEnergyTimeline::default();
         for i in 0..400 {
             t.push_window(&tone(0.1), &tone(0.0), RATE);
-            t.add_mic_speech(i as f64 * 600.0, i as f64 * 600.0 + 300.0);
+            mic_speech(&mut t, i as f64 * 600.0, i as f64 * 600.0 + 300.0);
         }
         let limit = (RETAIN_MS / 600.0) as usize + 2;
         assert!(t.windows.len() <= limit);

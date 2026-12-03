@@ -939,10 +939,11 @@ impl AudioPipeline {
     /// channel is sent on its own, since the mix would keep only one voice.
     fn send_segment(&mut self, segment: SpeechSegment) {
         let (start_ms, end_ms) = (segment.start_timestamp_ms, segment.end_timestamp_ms);
+        let mic_speech_since = self.mic_vad.active_speech_start_ms();
         let (attribution, evidence) = self.speaker_timeline.source_for(
             start_ms,
             end_ms,
-            self.mic_vad.active_speech_start_ms(),
+            mic_speech_since,
             self.sys_vad.active_speech_start_ms(),
         );
         info!(
@@ -959,23 +960,30 @@ impl AudioPipeline {
         );
 
         let parts = match attribution {
-            Attribution::Single(source) => vec![(source, segment.samples)],
+            Attribution::Single(source) => vec![(source, start_ms, segment.samples)],
             Attribution::Split => [DeviceType::Microphone, DeviceType::System]
                 .into_iter()
                 .filter_map(|source| {
+                    let (from_ms, to_ms) = match source {
+                        DeviceType::Microphone => self
+                            .speaker_timeline
+                            .mic_speech_span(start_ms, end_ms, mic_speech_since)
+                            .unwrap_or((start_ms, end_ms)),
+                        DeviceType::System => (start_ms, end_ms),
+                    };
                     let raw = self
                         .speaker_timeline
-                        .channel_audio(&source, start_ms, end_ms, self.sample_rate)?;
-                    Some((source, ContinuousVadProcessor::resample_rate_to_16k(&raw, self.sample_rate)))
+                        .channel_audio(&source, from_ms, to_ms, self.sample_rate)?;
+                    Some((source, from_ms, ContinuousVadProcessor::resample_rate_to_16k(&raw, self.sample_rate)))
                 })
                 .collect(),
         };
 
-        for (source, samples) in parts {
+        for (source, part_start_ms, samples) in parts {
             let chunk = AudioChunk {
                 data: samples,
                 sample_rate: 16000,
-                timestamp: start_ms / 1000.0,
+                timestamp: part_start_ms / 1000.0,
                 chunk_id: self.chunk_id_counter,
                 device_type: source,
             };
