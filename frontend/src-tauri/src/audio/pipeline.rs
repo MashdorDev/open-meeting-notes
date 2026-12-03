@@ -752,6 +752,8 @@ pub struct AudioPipeline {
     /// Removes speaker playback from the mic, with the system window as the
     /// reference, before the windows are mixed.
     echo_canceller: Option<super::echo_cancellation::MicEchoCanceller>,
+    /// `OMN_DEBUG_TRACKS` only: the mic and system tracks as WAVs.
+    debug_tracks: Option<super::debug_tracks::DebugTracks>,
 }
 
 impl AudioPipeline {
@@ -860,6 +862,7 @@ impl AudioPipeline {
             sys_vad,
             mic_normalizer,
             echo_canceller,
+            debug_tracks: super::debug_tracks::DebugTracks::from_env(sample_rate),
         })
     }
 
@@ -987,6 +990,9 @@ impl AudioPipeline {
     /// Echo cancellation, then mic loudness normalization, of one aligned
     /// window, before it is mixed.
     fn condition_mic(&mut self, mic_window: &mut Vec<f32>, sys_window: &mut Vec<f32>) {
+        if let Some(tracks) = self.debug_tracks.as_mut() {
+            tracks.write_raw_mic(mic_window);
+        }
         if let Some(aec) = self.echo_canceller.as_mut() {
             aec.process(mic_window, sys_window);
         }
@@ -1001,6 +1007,9 @@ impl AudioPipeline {
 
     /// Mix one window and send it to the VAD (transcription) and the recording.
     fn mix_and_dispatch(&mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64) {
+        if let Some(tracks) = self.debug_tracks.as_mut() {
+            tracks.write(mic_window, sys_window);
+        }
         self.speaker_timeline.push_window(mic_window, sys_window, self.sample_rate);
         match self.mic_vad.process_audio(mic_window) {
             Ok(mic_segments) => {
