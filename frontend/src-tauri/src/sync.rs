@@ -164,6 +164,107 @@ pub async fn sync_now<R: Runtime>(app: AppHandle<R>) -> Result<SyncCounts, Strin
     run(&app).await
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct HiddenMeeting {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    /// When the other machine deleted it, in ms; removed here TRASH_MS later.
+    pub deleted_at: i64,
+}
+
+/// Meetings deleted on another machine and hidden here until they are removed.
+#[tauri::command]
+pub async fn list_hidden_meetings(state: tauri::State<'_, AppState>) -> Result<Vec<HiddenMeeting>, String> {
+    sqlx::query_as(
+        "SELECT m.id, COALESCE(m.title, '') AS title, COALESCE(m.created_at, '') AS created_at, t.deleted_at
+         FROM sync_trash t JOIN meetings m ON m.id = t.meeting_id ORDER BY t.deleted_at DESC",
+    )
+    .fetch_all(state.db_manager.pool())
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Brings a hidden meeting back, and sends it to the server again on the
+/// next sync, stamped now, so it is newer than the delete and the other
+/// machines get it back too.
+#[tauri::command]
+pub async fn restore_hidden_meeting(state: tauri::State<'_, AppState>, meeting_id: String) -> Result<(), String> {
+    // Holds the running flag, so the 30-day removal in a sync cannot
+    // delete the meeting while it is being restored.
+    {
+        let mut status = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+        if status.running {
+            return Err("A sync is running; try again in a moment".into());
+        }
+        status.running = true;
+    }
+    let result = restore(state.db_manager.pool(), &meeting_id).await;
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("This meeting is no longer hidden: it was removed or came back already".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Returns false when the meeting was not hidden.
+async fn restore(pool: &SqlitePool, meeting_id: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let deleted_at: Option<i64> = sqlx::query_scalar("SELECT deleted_at FROM sync_trash WHERE meeting_id = ?")
+        .bind(meeting_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(deleted_at) = deleted_at else {
+        return Ok(false);
+    };
+    let mut resend = settle_skipped(&mut tx, meeting_id, deleted_at).await?;
+    resend.push(("meeting", meeting_id.to_string()));
+    for (kind, id) in &resend {
+        // Forgetting the saved hash makes the push send it again, stamped
+        // after the delete even if the deleting machine's clock ran ahead.
+        forget(&mut tx, kind, id).await?;
+        sqlx::query("INSERT OR REPLACE INTO sync_floor (kind, id, at) VALUES (?, ?, ?)")
+            .bind(kind)
+            .bind(id)
+            .bind(deleted_at + 1)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM sync_trash WHERE meeting_id = ?").bind(meeting_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// For a hidden meeting coming back: removes the records whose delete,
+/// skipped while it was hidden, came before the meeting's own delete (a
+/// line a retranscription replaced), and returns the others, which were
+/// deleted with the meeting and come back with it.
+async fn settle_skipped(
+    conn: &mut SqliteConnection,
+    meeting_id: &str,
+    deleted_at: i64,
+) -> Result<Vec<(&'static str, String)>, sqlx::Error> {
+    let mut kept = Vec::new();
+    for (kind, id) in child_records(conn, meeting_id).await? {
+        let skipped: Option<i64> = sqlx::query_scalar("SELECT deleted_at FROM sync_trash_skipped WHERE kind = ? AND id = ?")
+            .bind(kind)
+            .bind(&id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if skipped.is_some_and(|at| at < deleted_at) {
+            if let Some(&(_, table, keys, _)) = TABLES.iter().find(|t| t.0 == kind) {
+                sqlx::query(&format!("DELETE FROM \"{table}\" WHERE {} = ?", id_expr(keys))).bind(&id).execute(&mut *conn).await?;
+            }
+            forget(conn, kind, &id).await?;
+        } else {
+            sqlx::query("DELETE FROM sync_trash_skipped WHERE kind = ? AND id = ?").bind(kind).bind(&id).execute(&mut *conn).await?;
+            kept.push((kind, id));
+        }
+    }
+    Ok(kept)
+}
+
 /// Syncs every INTERVAL while sync is set up and nothing is recording.
 pub fn spawn_loop<R: Runtime>(app: AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
@@ -340,6 +441,15 @@ async fn push(pool: &SqlitePool, config: &SyncConfig) -> anyhow::Result<(usize, 
             if !reply.accepted.iter().any(|a| a.kind == change.kind && a.id == change.id) {
                 continue;
             }
+            // Each send of a restored record goes out above the last one
+            // until this clock passes the floor: an edit stamped lower
+            // would be refused while the server holds the restore's stamp.
+            sqlx::query("UPDATE sync_floor SET at = ? WHERE kind = ? AND id = ?")
+                .bind(change.updated_at + 1)
+                .bind(change.kind)
+                .bind(&change.id)
+                .execute(&mut *tx)
+                .await?;
             if change.deleted {
                 forget(&mut tx, change.kind, &change.id).await?;
             } else {
@@ -479,6 +589,7 @@ async fn apply(conn: &mut SqliteConnection, record: &Record, server_wins: bool) 
     }
     let key = id_expr(keys);
     sqlx::query("DELETE FROM sync_waiting WHERE kind = ? AND id = ?").bind(kind).bind(&record.id).execute(&mut *conn).await?;
+    sqlx::query("DELETE FROM sync_trash_skipped WHERE kind = ? AND id = ?").bind(kind).bind(&record.id).execute(&mut *conn).await?;
 
     if record.deleted {
         if current.is_none() {
@@ -501,6 +612,12 @@ async fn apply(conn: &mut SqliteConnection, record: &Record, server_wins: bool) 
         .fetch_one(&mut *conn)
         .await?;
         if in_trash {
+            sqlx::query("INSERT OR REPLACE INTO sync_trash_skipped (kind, id, deleted_at) VALUES (?, ?, ?)")
+                .bind(kind)
+                .bind(&record.id)
+                .bind(record.updated_at)
+                .execute(&mut *conn)
+                .await?;
             return Ok(false);
         }
         sqlx::query(&format!("DELETE FROM \"{table}\" WHERE {key} = ?")).bind(&record.id).execute(&mut *conn).await?;
@@ -560,7 +677,16 @@ async fn apply(conn: &mut SqliteConnection, record: &Record, server_wins: bool) 
         sqlx::query(&format!("UPDATE sync_files SET mtime = NULL WHERE {key} = ?")).bind(&record.id).execute(&mut *conn).await?;
     }
     let restored = if kind == "meeting" {
-        sqlx::query("DELETE FROM sync_trash WHERE meeting_id = ?").bind(&record.id).execute(&mut *conn).await?.rows_affected() > 0
+        let deleted_at: Option<i64> = sqlx::query_scalar("SELECT deleted_at FROM sync_trash WHERE meeting_id = ?")
+            .bind(&record.id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if let Some(deleted_at) = deleted_at {
+            // Restored on another machine.
+            settle_skipped(conn, &record.id, deleted_at).await?;
+            sqlx::query("DELETE FROM sync_trash WHERE meeting_id = ?").bind(&record.id).execute(&mut *conn).await?;
+        }
+        deleted_at.is_some()
     } else {
         false
     };
@@ -577,7 +703,8 @@ async fn apply(conn: &mut SqliteConnection, record: &Record, server_wins: bool) 
 }
 
 async fn forget(conn: &mut SqliteConnection, kind: &str, id: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM sync_state WHERE kind = ? AND id = ?").bind(kind).bind(id).execute(conn).await?;
+    sqlx::query("DELETE FROM sync_state WHERE kind = ? AND id = ?").bind(kind).bind(id).execute(&mut *conn).await?;
+    sqlx::query("DELETE FROM sync_trash_skipped WHERE kind = ? AND id = ?").bind(kind).bind(id).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -615,6 +742,12 @@ pub(crate) async fn ensure_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> 
          PRIMARY KEY (kind, id))",
         "CREATE TABLE IF NOT EXISTS sync_cursor (server TEXT PRIMARY KEY, since INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS sync_trash (meeting_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)",
+        // Deletes of a hidden meeting's records, kept so a restore can tell
+        // the ones made before the meeting's delete.
+        "CREATE TABLE IF NOT EXISTS sync_trash_skipped (kind TEXT NOT NULL, id TEXT NOT NULL, deleted_at INTEGER NOT NULL,
+         PRIMARY KEY (kind, id))",
+        // The earliest time a restored record may be sent with.
+        "CREATE TABLE IF NOT EXISTS sync_floor (kind TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (kind, id))",
         crate::sync_files::TABLE,
         "CREATE TABLE IF NOT EXISTS sync_waiting (kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
          updated_at INTEGER NOT NULL, arrived_at INTEGER NOT NULL, PRIMARY KEY (kind, id))",
@@ -670,6 +803,15 @@ async fn row_hash(
 /// retranscription replaced), stamped `now`, with the new hash.
 async fn changed_records(pool: &SqlitePool, now: i64) -> Result<Vec<(Change, String)>, sqlx::Error> {
     let mut conn = pool.acquire().await?;
+    sqlx::query("DELETE FROM sync_floor WHERE at <= ?").bind(now).execute(&mut *conn).await?;
+    let floors: std::collections::HashMap<(String, String), i64> =
+        sqlx::query_as::<_, (String, String, i64)>("SELECT kind, id, at FROM sync_floor")
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .map(|(kind, id, at)| ((kind, id), at))
+            .collect();
+    let stamp = |kind: &str, id: &str| floors.get(&(kind.to_string(), id.to_string())).map_or(now, |&at| at.max(now));
     let mut changes = Vec::new();
     for (kind, table, keys, local) in TABLES {
         let columns = table_columns(&mut conn, table).await?;
@@ -689,7 +831,8 @@ async fn changed_records(pool: &SqlitePool, now: i64) -> Result<Vec<(Change, Str
             let hash = hash(&body);
             if saved.as_deref() != Some(hash.as_str()) {
                 let body = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-                changes.push((Change { kind, id, body, updated_at: now, deleted: false }, hash));
+                let updated_at = stamp(kind, &id);
+                changes.push((Change { kind, id, body, updated_at, deleted: false }, hash));
             }
         }
         let gone: Vec<String> = sqlx::query_scalar(&format!(
@@ -700,7 +843,8 @@ async fn changed_records(pool: &SqlitePool, now: i64) -> Result<Vec<(Change, Str
         .fetch_all(&mut *conn)
         .await?;
         for id in gone {
-            changes.push((Change { kind, id, body: serde_json::Value::Null, updated_at: now, deleted: true }, String::new()));
+            let updated_at = stamp(kind, &id);
+            changes.push((Change { kind, id, body: serde_json::Value::Null, updated_at, deleted: true }, String::new()));
         }
     }
     Ok(changes)
@@ -744,6 +888,56 @@ mod tests {
     async fn apply_one(pool: &SqlitePool, record: Record) -> bool {
         let mut conn = pool.acquire().await.unwrap();
         apply(&mut conn, &record, false).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_meeting_restored_elsewhere_keeps_the_earlier_deletes() {
+        let pool = pool().await;
+        let meeting = serde_json::json!({ "id": "meeting-9", "title": "Hub MVP", "created_at": "a", "updated_at": "b" });
+        assert!(apply_one(&pool, record("meeting", "meeting-9", meeting.clone(), 5)).await);
+        for line in ["t-old", "t-kept"] {
+            let body = serde_json::json!({ "id": line, "meeting_id": "meeting-9", "transcript": line, "audio_start_time": 0 });
+            assert!(apply_one(&pool, record("transcript", line, body, 5)).await);
+        }
+        assert!(apply_one(&pool, record("meeting", "meeting-9", serde_json::Value::Null, 600)).await);
+        apply_one(&pool, record("transcript", "t-old", serde_json::Value::Null, 550)).await;
+        apply_one(&pool, record("transcript", "t-kept", serde_json::Value::Null, 600)).await;
+
+        assert!(apply_one(&pool, record("meeting", "meeting-9", meeting, 601)).await);
+        let lines: Vec<String> = sqlx::query_scalar("SELECT id FROM transcripts WHERE meeting_id = 'meeting-9'").fetch_all(&pool).await.unwrap();
+        assert_eq!(lines, vec!["t-kept".to_string()]);
+        let skipped: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_trash_skipped").fetch_one(&pool).await.unwrap();
+        assert_eq!(skipped, 0);
+    }
+
+    #[tokio::test]
+    async fn a_restored_meeting_is_sent_again_newer_than_the_delete() {
+        let pool = pool().await;
+        let meeting = serde_json::json!({ "id": "meeting-9", "title": "Hub MVP", "created_at": "a", "updated_at": "b" });
+        assert!(apply_one(&pool, record("meeting", "meeting-9", meeting, 5)).await);
+        for line in ["t-old", "t-kept"] {
+            let body = serde_json::json!({ "id": line, "meeting_id": "meeting-9", "transcript": line, "audio_start_time": 0 });
+            assert!(apply_one(&pool, record("transcript", line, body, 5)).await);
+        }
+        // The other machine: a retranscription replaced t-old, then the
+        // meeting was deleted, which deletes its lines with it.
+        assert!(apply_one(&pool, record("meeting", "meeting-9", serde_json::Value::Null, 600)).await);
+        apply_one(&pool, record("transcript", "t-old", serde_json::Value::Null, 550)).await;
+        apply_one(&pool, record("transcript", "t-kept", serde_json::Value::Null, 600)).await;
+        let ours = |changes: Vec<(Change, String)>| -> Vec<Change> {
+            changes.into_iter().map(|c| c.0).filter(|c| ["meeting-9", "t-old", "t-kept"].contains(&c.id.as_str())).collect()
+        };
+        assert!(ours(changed_records(&pool, 7).await.unwrap()).is_empty(), "hidden, so not sent");
+
+        assert!(restore(&pool, "meeting-9").await.unwrap());
+        assert!(!restore(&pool, "meeting-9").await.unwrap(), "not hidden any more");
+        let lines: Vec<String> = sqlx::query_scalar("SELECT id FROM transcripts WHERE meeting_id = 'meeting-9'").fetch_all(&pool).await.unwrap();
+        assert_eq!(lines, vec!["t-kept".to_string()], "the earlier delete stands");
+        // This machine's clock is behind the delete: sent after it anyway.
+        let mut sent: Vec<_> = ours(changed_records(&pool, 8).await.unwrap()).into_iter().map(|c| (c.id, c.updated_at, c.deleted)).collect();
+        sent.sort();
+        assert_eq!(sent, vec![("meeting-9".to_string(), 601, false), ("t-kept".to_string(), 601, false)]);
+        assert_eq!(ours(changed_records(&pool, 900).await.unwrap()).iter().map(|c| c.updated_at).max(), Some(900));
     }
 
     #[tokio::test]
