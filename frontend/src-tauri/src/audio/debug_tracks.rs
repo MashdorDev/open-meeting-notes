@@ -8,7 +8,8 @@
 //!   timeline and the VADs see, aligned with each other and with the
 //!   segment times in the log.
 //!
-//! About 115 MB per track per hour. Used to replay a real call's labelling
+//! About 115 MB per track per hour; the sizes in each header are kept
+//! current every 10 s, so the files stay readable if the app is killed. Used to replay a real call's labelling
 //! (who said what) offline; off when the variable is unset.
 
 use super::vad::ContinuousVadProcessor;
@@ -60,18 +61,23 @@ impl DebugTracks {
     }
 }
 
-/// 16-bit PCM WAV whose sizes are filled in when it is dropped. A write
-/// error stops that file and is logged once; recording goes on.
+/// Header sizes are rewritten this often (10 s of audio), so a killed or
+/// crashed app still leaves readable files.
+const HEADER_EVERY_BYTES: u32 = RATE * 2 * 10;
+
+/// 16-bit PCM WAV. A write error stops that file, keeping what was written,
+/// and is logged once; recording goes on.
 struct WavWriter {
     out: Option<BufWriter<File>>,
     data_bytes: u32,
+    header_at: u32,
 }
 
 impl WavWriter {
     fn create(path: &Path) -> std::io::Result<Self> {
         let mut out = BufWriter::new(File::create(path)?);
         out.write_all(&header(0))?;
-        Ok(Self { out: Some(out), data_bytes: 0 })
+        Ok(Self { out: Some(out), data_bytes: 0, header_at: 0 })
     }
 
     fn write(&mut self, samples: &[f32]) {
@@ -86,25 +92,39 @@ impl WavWriter {
         }
         if let Err(e) = out.write_all(&bytes) {
             warn!("Debug tracks: write failed, stopping this file: {e}");
-            self.out = None;
+            self.finish();
             return;
         }
         self.data_bytes += bytes.len() as u32;
+        if self.data_bytes - self.header_at >= HEADER_EVERY_BYTES {
+            self.header_at = self.data_bytes;
+            if let Err(e) = self.out.as_mut().map_or(Ok(()), |out| update_header(out, self.data_bytes)) {
+                warn!("Debug tracks: header update failed, stopping this file: {e}");
+                self.out = None;
+            }
+        }
+    }
+
+    /// Writes the final sizes (of what reached the file) and closes it.
+    fn finish(&mut self) {
+        let Some(mut out) = self.out.take() else { return };
+        if let Err(e) = update_header(&mut out, self.data_bytes) {
+            warn!("Debug tracks: could not finish a WAV header: {e}");
+        }
     }
 }
 
 impl Drop for WavWriter {
     fn drop(&mut self) {
-        let Some(mut out) = self.out.take() else { return };
-        let result = (|| {
-            out.seek(SeekFrom::Start(0))?;
-            out.write_all(&header(self.data_bytes))?;
-            out.flush()
-        })();
-        if let Err(e) = result {
-            warn!("Debug tracks: could not finish a WAV header: {e}");
-        }
+        self.finish();
     }
+}
+
+fn update_header(out: &mut BufWriter<File>, data_bytes: u32) -> std::io::Result<()> {
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&header(data_bytes))?;
+    out.seek(SeekFrom::End(0))?;
+    out.flush()
 }
 
 fn header(data_bytes: u32) -> [u8; 44] {
@@ -128,6 +148,17 @@ fn header(data_bytes: u32) -> [u8; 44] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_are_current_before_the_file_is_closed() {
+        let path = std::env::temp_dir().join(format!("omn-debug-wav-{}.wav", std::process::id()));
+        let mut wav = WavWriter::create(&path).unwrap();
+        wav.write(&vec![0.1; (RATE * 11) as usize]); // 11 s, past one header update
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), RATE * 2 * 11);
+        drop(wav);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn a_finished_wav_has_its_sizes_filled_in() {
