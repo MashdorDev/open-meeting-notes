@@ -191,19 +191,24 @@ async fn uses_parakeet(pool: &SqlitePool) -> Result<bool> {
     Ok(provider.as_deref() == Some("parakeet"))
 }
 
-/// True when the meeting has lines from both the mic and the call audio. The
+/// Fewer lines than this on one side are strays (a chime, a short clip on a
+/// room recording), not a call.
+const MIN_LINES_PER_SIDE: i64 = 5;
+
+/// True when the meeting has at least `MIN_LINES_PER_SIDE` lines from both
+/// the mic and the call audio. The
 /// live pass transcribed each side on its own there, while the stop pass
-/// hears the mix, where the louder side covers the other: on a 87-min call
+/// hears the mix, where the louder side covers the other: on an 87-min call
 /// (2 Dec) it took 27 min and the call side went from 6.3% to 6.5% word error
 /// against Google's transcript, with full precision only 0.6 points better.
 async fn has_both_sources(pool: &SqlitePool, meeting_id: &str) -> Result<bool> {
-    let sources: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT speaker) FROM transcripts WHERE meeting_id = ? AND speaker IN ('mic', 'system')",
+    let (mic, system): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(speaker = 'mic'), 0), COALESCE(SUM(speaker = 'system'), 0) FROM transcripts WHERE meeting_id = ?",
     )
     .bind(meeting_id)
     .fetch_one(pool)
     .await?;
-    Ok(sources == 2)
+    Ok(mic >= MIN_LINES_PER_SIDE && system >= MIN_LINES_PER_SIDE)
 }
 
 async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path, fixes: &[WordFix]) -> Result<usize> {
@@ -607,17 +612,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_meeting_with_lines_from_both_sides_counts_as_a_call() {
+    async fn only_a_meeting_with_enough_lines_from_both_sides_counts_as_a_call() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .unwrap();
         sqlx::query("CREATE TABLE transcripts (meeting_id TEXT, speaker TEXT)").execute(&pool).await.unwrap();
-        for (meeting, speaker) in [("call", "mic"), ("call", "system"), ("call", "mic"), ("room", "mic"), ("room", "mic"), ("old", "")] {
-            sqlx::query("INSERT INTO transcripts VALUES (?, ?)").bind(meeting).bind(speaker).execute(&pool).await.unwrap();
+        let lines = [("call", "mic", 5), ("call", "system", 40), ("room", "mic", 60), ("room", "system", 4), ("old", "", 9)];
+        for (meeting, speaker, count) in lines {
+            for _ in 0..count {
+                sqlx::query("INSERT INTO transcripts VALUES (?, ?)").bind(meeting).bind(speaker).execute(&pool).await.unwrap();
+            }
         }
         assert!(has_both_sources(&pool, "call").await.unwrap());
+        // A few stray call-side lines on a room recording.
         assert!(!has_both_sources(&pool, "room").await.unwrap());
         assert!(!has_both_sources(&pool, "old").await.unwrap());
         assert!(!has_both_sources(&pool, "missing").await.unwrap());
