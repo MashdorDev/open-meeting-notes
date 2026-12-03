@@ -32,12 +32,16 @@ const SYSTEM_SILENCE_RMS: f64 = 0.003;
 /// local user's.
 const MIN_MIC_SPEECH_SHARE: f64 = 0.5;
 
-/// Share of mic speech above which a segment with active system audio is
+/// Mic speech, in ms, above which a segment with active system audio is
 /// treated as both sides talking, as long as the mic is not quieter than the
 /// system channel while the mic hears speech (quieter mic speech is speaker
 /// echo, not the local user). Comparing over the whole segment would count
-/// the user's pauses and lose a short sentence said over a loud video.
-const MIN_OVERLAP_MIC_SPEECH_SHARE: f64 = 0.2;
+/// the user's pauses and lose a short sentence said over a loud video. An
+/// amount, not a share of the segment: on the 2026-12-02 call a share of 20%
+/// sent 82 segments with a short reply ("yeah", "that's sick") over a long
+/// remote sentence out whole as the other side, and the reply was lost under
+/// the louder voice (Dor's side had 431 fewer words than Google's transcript).
+const MIN_OVERLAP_MIC_SPEECH_MS: f64 = 300.0;
 
 /// Share of system speech needed for a segment to count as both sides talking.
 const MIN_OVERLAP_SYS_SPEECH_SHARE: f64 = 0.2;
@@ -115,7 +119,7 @@ fn overlap(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> f64 {
     (a_end.min(b_end) - a_start.max(b_start)).max(0.0)
 }
 
-fn speech_share(
+fn speech_ms(
     intervals: &VecDeque<(f64, f64)>,
     since: Option<f64>,
     now_ms: f64,
@@ -126,8 +130,19 @@ fn speech_share(
     if let Some(since) = since {
         speech_ms += overlap(start_ms, end_ms, since, now_ms);
     }
+    speech_ms
+}
+
+fn speech_share(
+    intervals: &VecDeque<(f64, f64)>,
+    since: Option<f64>,
+    now_ms: f64,
+    start_ms: f64,
+    end_ms: f64,
+) -> f64 {
     let duration = end_ms - start_ms;
-    if duration > 0.0 { (speech_ms / duration).min(1.0) } else { 0.0 }
+    let speech = speech_ms(intervals, since, now_ms, start_ms, end_ms);
+    if duration > 0.0 { (speech / duration).min(1.0) } else { 0.0 }
 }
 
 impl SpeakerEnergyTimeline {
@@ -212,6 +227,7 @@ impl SpeakerEnergyTimeline {
         }
         let (mic_rms_in_speech, sys_rms_in_speech) = (level(mic, samples), level(sys, samples));
 
+        let mic_speech_ms = speech_ms(&self.mic_speech, mic_speech_since, self.elapsed_ms, start_ms, end_ms);
         let mic_speech_share =
             speech_share(&self.mic_speech, mic_speech_since, self.elapsed_ms, start_ms, end_ms);
         let sys_speech_share =
@@ -227,7 +243,7 @@ impl SpeakerEnergyTimeline {
             sys_rms_in_speech,
         };
         let both_spoke = system_active
-            && mic_speech_share >= MIN_OVERLAP_MIC_SPEECH_SHARE
+            && mic_speech_ms >= MIN_OVERLAP_MIC_SPEECH_MS
             && sys_speech_share >= MIN_OVERLAP_SYS_SPEECH_SHARE
             && (mic_rms_in_speech >= sys_rms_in_speech
                 || (mic_rms_in_speech >= MIN_REPLY_MIC_RMS
@@ -395,6 +411,32 @@ mod tests {
         t.add_mic_speech(0.0, 800.0); // 800 of 3000 ms
         t.add_sys_speech(0.0, 3000.0);
         assert_eq!(label(&t, 0.0, 3000.0), Attribution::Split);
+    }
+
+    #[test]
+    fn a_short_reply_in_a_long_remote_sentence_is_split() {
+        // Seen live (2026-12-02): "yeah" for 450 ms inside 8.4 s of the other
+        // side talking, about 5% of the segment.
+        let mut t = SpeakerEnergyTimeline::default();
+        for i in 0..14 {
+            let mic = if i == 6 { tone(0.08) } else { tone(0.0) };
+            t.push_window(&mic, &tone(0.05), RATE);
+        }
+        t.add_mic_speech(3_650.0, 4_100.0);
+        t.add_sys_speech(0.0, 8_400.0);
+        assert_eq!(label(&t, 0.0, 8_400.0), Attribution::Split);
+    }
+
+    #[test]
+    fn a_mic_blip_under_300_ms_is_not_split() {
+        let mut t = SpeakerEnergyTimeline::default();
+        for i in 0..14 {
+            let mic = if i == 6 { tone(0.08) } else { tone(0.0) };
+            t.push_window(&mic, &tone(0.05), RATE);
+        }
+        t.add_mic_speech(3_650.0, 3_900.0);
+        t.add_sys_speech(0.0, 8_400.0);
+        assert_eq!(label(&t, 0.0, 8_400.0), SYS);
     }
 
     #[test]
