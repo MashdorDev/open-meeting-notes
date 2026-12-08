@@ -1,6 +1,7 @@
 # Vendored from https://github.com/emotechlab/silero-rs at 26a6460 (MIT, see
-# LICENSE). Local change: one intra-op thread and no spin-waiting per session,
-# because the app runs three VADs about 100 times a second (OMN-1).
+# LICENSE). Local changes (OMN-1): one intra-op thread and no spin-waiting
+# per session, because the app runs three VADs about 100 times a second; and
+# the buffer is trimmed during silence (`trim_idle_silence`).
 [package]
 name = "silero"
 version = "0.1.0"
