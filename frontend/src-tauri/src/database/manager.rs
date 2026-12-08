@@ -41,6 +41,16 @@ impl DatabaseManager {
         ensure_transcripts_column(&pool, "live_words", "TEXT").await?;
         ensure_voice_samples_table(&pool).await?;
         crate::sync::ensure_tables(&pool).await?;
+        // Meeting pages, the stop pass and the home list all filter
+        // transcripts by meeting and sort by start time; without this each
+        // scanned the whole table (home list 36 ms -> 2.7 ms on 4,667 lines).
+        // Not a migration: a recorded version would stop older builds that
+        // share this database from starting.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_transcripts_meeting_start ON transcripts(meeting_id, audio_start_time)",
+        )
+        .execute(&pool)
+        .await?;
 
         Ok(DatabaseManager { pool })
     }
