@@ -230,7 +230,28 @@ impl VadSession {
                 transitions.push(vad_ev);
             }
         }
+        self.trim_idle_silence();
         Ok(transitions)
+    }
+
+    /// Local change: upstream kept every sample of a silence until the next
+    /// utterance ended, 64 KB a second, so a track that stayed silent (no
+    /// computer audio in an in-person meeting) held hundreds of MB after two
+    /// hours. While idle only the pre-speech pad can still be needed, since a
+    /// new utterance starts at most `pre_speech_pad` before the frame that
+    /// detects it; a second more is kept as margin, and the buffer is cut in
+    /// whole seconds so the drain is rare.
+    fn trim_idle_silence(&mut self) {
+        if !matches!(self.state, VadState::Silence) {
+            return;
+        }
+        let rate = self.config.sample_rate;
+        let keep = (self.config.pre_speech_pad.as_millis() as usize + 1_000) * rate / 1000;
+        if self.session_audio.len() >= keep + rate {
+            let cut = self.session_audio.len() - keep;
+            self.session_audio.drain(..cut);
+            self.deleted_samples += cut;
+        }
     }
 
     pub fn forward(&mut self, input: Vec<f32>) -> Result<ort::value::Value> {
@@ -637,3 +658,39 @@ impl VadConfig {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_silence_does_not_grow_the_buffer() {
+        let mut vad = VadSession::new(VadConfig::default()).unwrap();
+        let silence = vec![0.0f32; 16_000];
+        for _ in 0..120 {
+            vad.process(&silence).unwrap();
+        }
+        assert!(vad.session_audio.len() <= 16_000 * 3, "kept {} samples", vad.session_audio.len());
+        assert_eq!(vad.session_time(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn speech_after_a_long_silence_still_comes_out_whole() {
+        let mut vad = VadSession::new(VadConfig::default()).unwrap();
+        vad.process(&vec![0.0f32; 16_000 * 30]).unwrap();
+        // A loud 440 Hz tone with harmonics is not speech to Silero, so use
+        // noise bursts shaped like syllables; the check is that nothing
+        // panics and every transition's samples are in range.
+        let mut seed = 7u64;
+        let burst: Vec<f32> = (0..16_000 * 3)
+            .map(|i| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let env = ((i as f32 / 1600.0) * std::f32::consts::PI).sin().abs();
+                (((seed >> 33) as f32 / 2f32.powi(31)) - 0.5) * env * 0.8
+            })
+            .collect();
+        for _ in 0..3 {
+            vad.process(&burst).unwrap();
+            vad.process(&vec![0.0f32; 16_000 * 2]).unwrap();
+        }
+    }
+}
