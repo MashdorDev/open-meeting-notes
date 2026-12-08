@@ -22,6 +22,8 @@ const SHIFT: usize = 128;
 pub const LATENCY: usize = BLOCK - SHIFT;
 /// Samples consumed per model step (8 ms).
 pub const HOP: usize = SHIFT;
+/// Hops after a restart whose overlap-add is still missing earlier blocks.
+const WARMUP_HOPS: usize = BLOCK / SHIFT - 1;
 
 pub struct NeuralEcho {
     model_1: Session,
@@ -36,6 +38,10 @@ pub struct NeuralEcho {
     pending_mic: Vec<f32>,
     pending_ref: Vec<f32>,
     failed_hops: u64,
+    /// Hops run since the model last started; 0 while it is idle.
+    run_hops: usize,
+    /// Hops passed through without running the model.
+    pub skipped_hops: u64,
     // scratch
     spec: Vec<Complex<f32>>,
     ref_spec: Vec<Complex<f32>>,
@@ -71,6 +77,8 @@ impl NeuralEcho {
             pending_mic: Vec::new(),
             pending_ref: Vec::new(),
             failed_hops: 0,
+            run_hops: 0,
+            skipped_hops: 0,
             spec: vec![Complex::default(); BLOCK / 2 + 1],
             ref_spec: vec![Complex::default(); BLOCK / 2 + 1],
             fft_in: vec![0.0; BLOCK],
@@ -82,7 +90,13 @@ impl NeuralEcho {
     /// output sample per input sample once a full hop is available (the
     /// remainder waits for the next call). A hop the model fails on passes the
     /// mic through, on the same timeline.
-    pub fn process(&mut self, mic: &[f32], reference: &[f32]) -> Vec<f32> {
+    ///
+    /// With `active` false (no playback near this audio) the model is not run
+    /// and the mic passes through: it is two inferences every 8 ms, the
+    /// largest steady cost of a recording. Stopping and restarting crossfade
+    /// over one hop, and a restart passes the mic through until the
+    /// overlap-add has all its blocks again.
+    pub fn process(&mut self, mic: &[f32], reference: &[f32], active: bool) -> Vec<f32> {
         let n = mic.len().min(reference.len());
         self.pending_mic.extend_from_slice(&mic[..n]);
         self.pending_ref.extend_from_slice(&reference[..n]);
@@ -94,18 +108,36 @@ impl NeuralEcho {
             self.mic_block[BLOCK - SHIFT..].copy_from_slice(&self.pending_mic[r.clone()]);
             self.ref_block.copy_within(SHIFT.., 0);
             self.ref_block[BLOCK - SHIFT..].copy_from_slice(&self.pending_ref[r]);
-            match self.hop() {
-                Ok(()) => out.extend_from_slice(&self.out_block[..SHIFT]),
-                Err(e) => {
-                    self.failed_hops += 1;
-                    if self.failed_hops == 1 || self.failed_hops % 1000 == 0 {
-                        log::warn!("Neural echo cancellation failed for {} hops: {e}", self.failed_hops);
-                    }
-                    // The mic `LATENCY` samples ago lines up with the output.
-                    out.extend_from_slice(&self.mic_block[..SHIFT]);
-                    self.out_block.copy_within(SHIFT.., 0);
-                    self.out_block[BLOCK - SHIFT..].fill(0.0);
+            // The mic `LATENCY` samples ago lines up with the output.
+            if !active && self.run_hops == 0 {
+                self.skipped_hops += 1;
+                out.extend_from_slice(&self.mic_block[..SHIFT]);
+                continue;
+            }
+            if let Err(e) = self.hop() {
+                self.failed_hops += 1;
+                if self.failed_hops == 1 || self.failed_hops % 1000 == 0 {
+                    log::warn!("Neural echo cancellation failed for {} hops: {e}", self.failed_hops);
                 }
+                out.extend_from_slice(&self.mic_block[..SHIFT]);
+                self.out_block.copy_within(SHIFT.., 0);
+                self.out_block[BLOCK - SHIFT..].fill(0.0);
+                continue;
+            }
+            if !active {
+                // Last hop before going idle: fade from the model to the mic.
+                crossfade(&mut out, &self.out_block[..SHIFT], &self.mic_block[..SHIFT]);
+                self.out_block.fill(0.0);
+                self.run_hops = 0;
+                continue;
+            }
+            self.run_hops += 1;
+            if self.run_hops <= WARMUP_HOPS {
+                out.extend_from_slice(&self.mic_block[..SHIFT]);
+            } else if self.run_hops == WARMUP_HOPS + 1 {
+                crossfade(&mut out, &self.mic_block[..SHIFT], &self.out_block[..SHIFT]);
+            } else {
+                out.extend_from_slice(&self.out_block[..SHIFT]);
             }
         }
         self.pending_mic.drain(..hops * SHIFT);
@@ -159,4 +191,13 @@ impl NeuralEcho {
         }
         Ok(())
     }
+}
+
+/// Appends a linear fade from `from` to `to`.
+fn crossfade(out: &mut Vec<f32>, from: &[f32], to: &[f32]) {
+    let n = from.len() as f32;
+    out.extend(from.iter().zip(to).enumerate().map(|(i, (&a, &b))| {
+        let t = (i + 1) as f32 / n;
+        a + (b - a) * t
+    }));
 }
