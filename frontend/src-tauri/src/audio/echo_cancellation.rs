@@ -348,25 +348,51 @@ fn fir() -> [f32; FIR_TAPS] {
     h
 }
 
-/// FIR filter state: the last `FIR_TAPS` inputs, newest last.
+/// FIR filter state: the last `FIR_TAPS` inputs, each stored twice so they
+/// are always one contiguous slice, oldest first. Three of these run per
+/// 48 kHz sample; a slice dot product vectorises, a `VecDeque` walk did not.
 struct Fir {
+    /// Taps reversed, so `h[j]` weighs the j-th oldest input.
     h: [f32; FIR_TAPS],
-    history: VecDeque<f32>,
+    ring: [f32; 2 * FIR_TAPS],
+    /// Where the oldest input sits in `ring`.
+    pos: usize,
 }
 
 impl Fir {
     fn new() -> Self {
-        Self { h: fir(), history: std::iter::repeat(0.0).take(FIR_TAPS).collect() }
+        let mut h = fir();
+        h.reverse();
+        Self { h, ring: [0.0; 2 * FIR_TAPS], pos: 0 }
     }
 
     fn push(&mut self, x: f32) {
-        self.history.pop_front();
-        self.history.push_back(x);
+        self.ring[self.pos] = x;
+        self.ring[self.pos + FIR_TAPS] = x;
+        self.pos = (self.pos + 1) % FIR_TAPS;
+    }
+
+    /// The input `FIR_TAPS - 1` samples ago.
+    fn oldest(&self) -> f32 {
+        self.ring[self.pos]
     }
 
     fn output(&self) -> f32 {
-        self.history.iter().rev().zip(&self.h).map(|(a, b)| a * b).sum()
+        dot(&self.ring[self.pos..self.pos + FIR_TAPS], &self.h)
     }
+}
+
+/// Dot product in eight running sums, an order the compiler can vectorise.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (a8, b8) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = a8.remainder().iter().zip(b8.remainder()).map(|(x, y)| x * y).sum();
+    let mut acc = [0f32; 8];
+    for (x, y) in a8.zip(b8) {
+        for k in 0..8 {
+            acc[k] += x[k] * y[k];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
 }
 
 /// 48 kHz → 16 kHz. Output k is the filtered input at 3k, so 16 kHz sample m
@@ -442,7 +468,7 @@ impl BandSplit {
             low.push(self.second.output());
             // The oldest input in the first filter's history, FIR_TAPS - 1 =
             // `DELAY` samples ago.
-            delayed.push(self.first.history[0]);
+            delayed.push(self.first.oldest());
         }
         (delayed, low)
     }
