@@ -12,7 +12,9 @@
 //! attenuated the band below it, so the saved voice keeps its full bandwidth
 //! while echo-only moments stay silent. It is left on with headphones: with no
 //! echo in the mic the model leaves the voice as it is (measured), and the
-//! output route can change mid-call.
+//! output route can change mid-call. It does not run while the computer is
+//! silent: with no playback within `ECHO_TAIL_MS` of a hop the mic passes
+//! through, which saves two inferences every 8 ms for most of a meeting.
 //!
 //! The model only removes echo that arrives after the reference it is given,
 //! so both tracks leave the canceller `LEAD_MS` later than they entered it:
@@ -180,6 +182,11 @@ const MIN_LAG_MS: i64 = 5;
 const MAX_LAG_MS: i64 = 500;
 /// Smaller estimate changes are measurement jitter.
 const LAG_HYSTERESIS_MS: i64 = 1;
+/// Reference samples below this (about -70 dBFS) cannot leave an audible echo.
+const REFERENCE_SILENCE: f32 = 3e-4;
+/// The model keeps running this long after the reference it pairs with went
+/// quiet: covers the room's reverb and a lag estimate that is a little off.
+const ECHO_TAIL_MS: i64 = 500;
 
 struct NeuralPath {
     model: NeuralEcho,
@@ -192,6 +199,10 @@ struct NeuralPath {
     /// 16 kHz reference history; `ref_base` is the absolute index of its front.
     ref16: VecDeque<f32>,
     ref_base: i64,
+    /// Absolute 16 kHz index of the last reference sample above
+    /// `REFERENCE_SILENCE`. The reference arrives ahead of the hop it pairs
+    /// with, so this also sees playback that is about to start.
+    ref_loud_at: i64,
     lag: LagEstimator,
     /// Echo lag in use, in 16 kHz samples.
     lag_in_use: i64,
@@ -201,6 +212,9 @@ struct NeuralPath {
     out48: VecDeque<f32>,
     #[cfg(test)]
     missing_reference: usize,
+    /// Runs the model on every hop, to compare against the gated output.
+    #[cfg(test)]
+    always_on: bool,
 }
 
 impl NeuralPath {
@@ -221,12 +235,15 @@ impl NeuralPath {
             mic_next: 0,
             ref16: VecDeque::new(),
             ref_base: 0,
+            ref_loud_at: i64::MIN / 2,
             lag: LagEstimator::new(),
             lag_in_use: ms16(DEFAULT_LAG_MS),
             lag_changes: VecDeque::new(),
             out48: std::iter::repeat(0.0).take(lead48 - chain).collect(),
             #[cfg(test)]
             missing_reference: 0,
+            #[cfg(test)]
+            always_on: false,
         })
     }
 
@@ -247,6 +264,10 @@ impl NeuralPath {
                 // in real_recordings_report).
                 self.lag_changes.push_back((from, lag));
             }
+        }
+        let first = self.ref_base + self.ref16.len() as i64;
+        if let Some(k) = ref16.iter().rposition(|x| x.abs() > REFERENCE_SILENCE) {
+            self.ref_loud_at = first + k as i64;
         }
         self.mic16.extend(mic16);
         self.ref16.extend(ref16);
@@ -274,7 +295,10 @@ impl NeuralPath {
                 })
                 .collect();
             let mic: Vec<f32> = self.mic16.drain(..hop).collect();
-            cleaned16.extend(self.model.process(&mic, &reference));
+            let active = self.ref_loud_at >= ref_start - ms16(ECHO_TAIL_MS);
+            #[cfg(test)]
+            let active = active || self.always_on;
+            cleaned16.extend(self.model.process(&mic, &reference, active));
             self.mic_next += hop as i64;
         }
         // Keep only the reference history a future hop can still need.
@@ -324,25 +348,51 @@ fn fir() -> [f32; FIR_TAPS] {
     h
 }
 
-/// FIR filter state: the last `FIR_TAPS` inputs, newest last.
+/// FIR filter state: the last `FIR_TAPS` inputs, each stored twice so they
+/// are always one contiguous slice, oldest first. Three of these run per
+/// 48 kHz sample; a slice dot product vectorises, a `VecDeque` walk did not.
 struct Fir {
+    /// Taps reversed, so `h[j]` weighs the j-th oldest input.
     h: [f32; FIR_TAPS],
-    history: VecDeque<f32>,
+    ring: [f32; 2 * FIR_TAPS],
+    /// Where the oldest input sits in `ring`.
+    pos: usize,
 }
 
 impl Fir {
     fn new() -> Self {
-        Self { h: fir(), history: std::iter::repeat(0.0).take(FIR_TAPS).collect() }
+        let mut h = fir();
+        h.reverse();
+        Self { h, ring: [0.0; 2 * FIR_TAPS], pos: 0 }
     }
 
     fn push(&mut self, x: f32) {
-        self.history.pop_front();
-        self.history.push_back(x);
+        self.ring[self.pos] = x;
+        self.ring[self.pos + FIR_TAPS] = x;
+        self.pos = (self.pos + 1) % FIR_TAPS;
+    }
+
+    /// The input `FIR_TAPS - 1` samples ago.
+    fn oldest(&self) -> f32 {
+        self.ring[self.pos]
     }
 
     fn output(&self) -> f32 {
-        self.history.iter().rev().zip(&self.h).map(|(a, b)| a * b).sum()
+        dot(&self.ring[self.pos..self.pos + FIR_TAPS], &self.h)
     }
+}
+
+/// Dot product in eight running sums, an order the compiler can vectorise.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (a8, b8) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = a8.remainder().iter().zip(b8.remainder()).map(|(x, y)| x * y).sum();
+    let mut acc = [0f32; 8];
+    for (x, y) in a8.zip(b8) {
+        for k in 0..8 {
+            acc[k] += x[k] * y[k];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
 }
 
 /// 48 kHz → 16 kHz. Output k is the filtered input at 3k, so 16 kHz sample m
@@ -418,7 +468,7 @@ impl BandSplit {
             low.push(self.second.output());
             // The oldest input in the first filter's history, FIR_TAPS - 1 =
             // `DELAY` samples ago.
-            delayed.push(self.first.history[0]);
+            delayed.push(self.first.oldest());
         }
         (delayed, low)
     }
@@ -660,6 +710,44 @@ mod tests {
         let (mt, st) = aec.drain().expect("pending audio");
         assert_eq!((mt.len(), st.len()), (LEAD, LEAD));
         assert!(aec.drain().is_none(), "a second flush adds nothing");
+    }
+
+    #[test]
+    fn silent_speakers_skip_the_model() {
+        let mut aec = MicEchoCanceller::new(48_000).unwrap();
+        let mic = bursts(48_000 * 3, 2);
+        let (mo, _) = run(&mut aec, &mic, &vec![0.0; mic.len()]);
+        let hops = (mic.len() / 3 - ms16(MIC_HOLD_MS) as usize) / neural_echo::HOP;
+        assert!(aec.path.model.skipped_hops as usize >= hops - 2, "skipped {} of {hops}", aec.path.model.skipped_hops);
+        // Passed through: the delayed mic, minus only the resampling images.
+        let r = LEAD + 2_000..mic.len() - 2_000;
+        assert!(si_sdr(&mo[r.clone()], &mic[r.start - LEAD..r.end - LEAD]) > 25.0);
+    }
+
+    #[test]
+    fn gating_matches_the_always_on_model_during_playback() {
+        // Two seconds of mic only, then the speakers play and echo back.
+        let n = 48_000 * 5;
+        let quiet = 48_000 * 2;
+        let voice = bursts(n, 21);
+        let far = bursts(n, 22);
+        let sys: Vec<f32> = (0..n).map(|i| if i >= quiet { far[i] } else { 0.0 }).collect();
+        let echo = delayed(&sys, 4_800, 0.3);
+        let mic: Vec<f32> = voice.iter().zip(&echo).map(|(v, e)| v * 0.2 + e).collect();
+
+        let mut gated = MicEchoCanceller::new(48_000).unwrap();
+        let mut always = MicEchoCanceller::new(48_000).unwrap();
+        always.path.always_on = true;
+        let (g, _) = run(&mut gated, &mic, &sys);
+        let (a, _) = run(&mut always, &mic, &sys);
+        assert!(gated.path.model.skipped_hops > 0);
+        // Each half second from when the delayed playback reaches the output:
+        // gating leaves no more echo in the mic than the always-on model.
+        for r in (quiet + LEAD..n).step_by(24_000).map(|s| s..(s + 24_000).min(n)) {
+            let raw = e(&mic[r.start - LEAD..r.end - LEAD]);
+            let (eg, ea) = (e(&g[r.clone()]), e(&a[r.clone()]));
+            assert!(eg <= 2.0 * ea + 0.01 * raw, "at {}: gated {:.4}, always on {:.4} of the raw mic", r.start, eg / raw, ea / raw);
+        }
     }
 
     /// Real built-in mic/speaker takes (48 kHz raw f32le files in

@@ -1,0 +1,26 @@
+# Vendored from https://github.com/emotechlab/silero-rs at 26a6460 (MIT, see
+# LICENSE). Local changes (OMN-1): one intra-op thread and no spin-waiting
+# per session, because the app runs three VADs about 100 times a second; and
+# the buffer is trimmed during silence (`trim_idle_silence`).
+[package]
+name = "silero"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+publish = false
+
+[features]
+default = ["static-model"]
+static-model = []
+
+[dependencies]
+anyhow = "1.0.86"
+ndarray = "0.16"
+ort = "=2.0.0-rc.10"
+thiserror = "2.0.4"
+tracing = { version = "0.1.40", default-features = false, features = ["std"] }
+
+# The serde and audio_resampler gates in src/lib.rs are left as upstream wrote
+# them; this copy does not ship those features.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("serde", "audio_resampler"))'] }

@@ -35,6 +35,7 @@ impl EmbeddingExtractor {
             .with_execution_providers(vec![CPUExecutionProvider::default().build()])?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(2)?
+            .with_intra_op_spinning(false)?
             .commit_from_file(model_path)?;
 
         // Resolve I/O names dynamically ("feats"/"embs" for WeSpeaker exports)
