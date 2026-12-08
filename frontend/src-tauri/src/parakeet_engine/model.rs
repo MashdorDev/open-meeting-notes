@@ -117,16 +117,17 @@ impl ParakeetModel {
             regular_name
         };
 
-        let mut builder = Session::builder()?
+        // A bounded pool that sleeps between runs. ORT's default is every
+        // core with spin-waiting threads, which held the CPU near 100% for
+        // the whole recording (OMN-1).
+        let threads = intra_threads.unwrap_or_else(crate::audio::HardwareProfile::inference_threads);
+        let builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_execution_providers(providers)?
-            .with_parallel_execution(true)?;
-
-        if let Some(threads) = intra_threads {
-            builder = builder
-                .with_intra_threads(threads)?
-                .with_inter_threads(threads)?;
-        }
+            .with_intra_threads(threads)?
+            .with_inter_threads(1)?
+            .with_intra_op_spinning(false)?
+            .with_inter_op_spinning(false)?;
 
         let session = builder.commit_from_file(model_dir.as_ref().join(&model_filename))?;
 

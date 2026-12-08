@@ -49,6 +49,13 @@ pub enum ChunkSizePreference {
 static HARDWARE_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
 
 impl HardwareProfile {
+    /// Threads for one heavy model run (Parakeet, Whisper on the CPU): half
+    /// the logical CPUs, at most 4. More threads barely speed these models up
+    /// but leave nothing for the audio pipeline and the rest of the machine.
+    pub fn inference_threads() -> usize {
+        (Self::detect().cpu_cores as usize / 2).clamp(1, 4)
+    }
+
     /// Get the detected hardware profile (cached after first call)
     pub fn detect() -> &'static HardwareProfile {
         HARDWARE_PROFILE.get_or_init(|| {

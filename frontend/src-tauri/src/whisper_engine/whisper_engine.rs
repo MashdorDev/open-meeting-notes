@@ -613,11 +613,7 @@ impl WhisperEngine {
         params.set_max_len(200);
         params.set_single_segment(false);
 
-        // Set thread count based on hardware (if supported by whisper.cpp)
-        if let Some(_max_threads) = adaptive_config.max_threads {
-            // Note: whisper.cpp may or may not expose thread control through params
-            // Removed debug log to reduce I/O overhead in transcription hot path
-        }
+        params.set_n_threads(crate::audio::HardwareProfile::inference_threads() as i32);
 
         let duration_seconds = audio_data.len() as f64 / 16000.0;
         let is_partial = duration_seconds < 15.0; // Consider chunks under 15s as partial
@@ -701,6 +697,7 @@ impl WhisperEngine {
         };
         params.set_language(language_code);
         params.set_translate(should_translate);
+        params.set_n_threads(crate::audio::HardwareProfile::inference_threads() as i32);
         params.set_no_timestamps(true);
         params.set_token_timestamps(true);
         params.set_print_special(false);
