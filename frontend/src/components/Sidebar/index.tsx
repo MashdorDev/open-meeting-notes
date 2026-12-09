@@ -2,7 +2,7 @@
 
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
-import { ChevronDown, ChevronRight, File, Settings, ChevronLeftCircle, ChevronRightCircle, Calendar, StickyNote, Home, Trash2, Mic, Square, Plus, Search, Pencil, NotebookPen, SearchIcon, X, Upload } from 'lucide-react';
+import { ChevronDown, ChevronRight, File, Settings, ChevronLeftCircle, ChevronRightCircle, Calendar, StickyNote, Home, Trash2, Mic, Square, Plus, Search, Pencil, NotebookPen, SearchIcon, X, Upload, Download } from 'lucide-react';
 import { SyncStatusLine } from './SyncStatusLine';
 import { useRouter, usePathname } from 'next/navigation';
 import { useSidebar } from './SidebarProvider';
@@ -16,6 +16,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
+import { useUpdateCheckContext } from '@/components/UpdateCheckProvider';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { useConfig } from '@/contexts/ConfigContext';
 
@@ -45,6 +46,7 @@ const Sidebar: React.FC = () => {
   const router = useRouter();
   const pathname = usePathname();
   const [appVersion, setAppVersion] = useState('');
+  const { updateInfo, isReady: updateReady, showUpdateDialog } = useUpdateCheckContext();
   useEffect(() => {
     getVersion().then(setAppVersion).catch((e) => console.error('Failed to read the app version:', e));
   }, []);
@@ -548,6 +550,23 @@ const Sidebar: React.FC = () => {
             </TooltipContent>
           </Tooltip>
 
+          {updateInfo && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  aria-label={`Update to version ${updateInfo.version}`}
+                  onClick={showUpdateDialog}
+                  className="p-2 rounded-lg hover:bg-gray-100 transition-colors duration-150"
+                >
+                  <Download className="w-5 h-5 text-blue-600" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="right">
+                <p>{updateReady ? `Version ${updateInfo.version} is ready, restart to update` : `Version ${updateInfo.version} is available`}</p>
+              </TooltipContent>
+            </Tooltip>
+          )}
+
           <FeedbackLink isCollapsed={isCollapsed} />
         </div>
       </TooltipProvider>
@@ -819,6 +838,14 @@ const Sidebar: React.FC = () => {
               <span>Settings</span>
             </button>
             <FeedbackLink isCollapsed={isCollapsed} />
+            {updateInfo && (
+              <button
+                onClick={showUpdateDialog}
+                className="w-full px-3 py-1 text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline"
+              >
+                {updateReady ? `Version ${updateInfo.version} is ready, restart to update` : `Version ${updateInfo.version} is available`}
+              </button>
+            )}
             <SyncStatusLine />
             {appVersion && (
               <div className="w-full flex items-center justify-center px-3 py-1 text-xs text-gray-400">

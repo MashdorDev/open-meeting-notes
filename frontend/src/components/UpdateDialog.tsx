@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { Download, X, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
+import { AlertCircle, Loader2 } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -10,287 +11,148 @@ import {
 } from './ui/dialog';
 import { Button } from './ui/button';
 import { updateService, UpdateInfo, UpdateProgress } from '@/services/updateService';
-import { check, Update } from '@tauri-apps/plugin-updater';
-import { relaunch } from '@tauri-apps/plugin-process';
 import { toast } from 'sonner';
 
 interface UpdateDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   updateInfo: UpdateInfo | null;
+  /** Installing restarts the app, which would cut a recording. */
+  isRecording: boolean;
+  onDownloaded?: () => void;
+  onSkip?: () => void;
 }
 
-export function UpdateDialog({ open, onOpenChange, updateInfo }: UpdateDialogProps) {
-  const [isDownloading, setIsDownloading] = useState(false);
+export function UpdateDialog({ open, onOpenChange, updateInfo, isRecording, onDownloaded, onSkip }: UpdateDialogProps) {
+  const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [update, setUpdate] = useState<Update | null>(null);
+  const [ready, setReady] = useState(false);
 
   useEffect(() => {
-    if (open && updateInfo?.available) {
-      // Reset state when dialog opens
-      setIsDownloading(false);
-      setProgress(null);
-      setError(null);
-
-      // Get the update object when dialog opens
-      check().then((updateResult) => {
-        if (updateResult?.available) {
-          setUpdate(updateResult);
-        } else {
-          setError('Update no longer available');
-        }
-      }).catch((err) => {
-        console.error('Failed to get update object:', err);
-        setError('Failed to prepare update: ' + (err.message || 'Unknown error'));
-      });
-    } else {
-      // Reset state when dialog closes
-      setIsDownloading(false);
-      setProgress(null);
-      setError(null);
-      setUpdate(null);
-    }
+    if (!open) return;
+    setError(null);
+    setReady(updateService.isDownloaded());
+    setProgress(updateService.currentProgress());
+    return updateService.onProgress(setProgress);
   }, [open, updateInfo]);
 
-  const handleDownloadAndInstall = async () => {
-    // Get update object if not already available
-    let updateToUse: Update | null = update;
-    if (!updateToUse) {
-      try {
-        const updateResult = await check();
-        if (updateResult?.available) {
-          updateToUse = updateResult;
-          setUpdate(updateResult);
-        } else {
-          setError('Update not available');
-          return;
-        }
-      } catch (err: any) {
-        setError('Failed to get update: ' + (err.message || 'Unknown error'));
-        return;
-      }
-    }
-
-    // At this point, updateToUse is guaranteed to be non-null
-    if (!updateToUse) {
-      return; // This should never happen, but TypeScript needs this check
-    }
-
-    setIsDownloading(true);
+  const handleInstall = async () => {
     setError(null);
-    setProgress({ downloaded: 0, total: 0, percentage: 0 });
-
-    try {
-      let downloaded = 0;
-      let contentLength = 0;
-
-      // Use the official Tauri updater API with progress callbacks
-      await updateToUse.downloadAndInstall((event) => {
-        switch (event.event) {
-          case 'Started':
-            contentLength = event.data.contentLength || 0;
-            console.log(`[UpdateDialog] Started downloading ${contentLength} bytes`);
-            setProgress({
-              downloaded: 0,
-              total: contentLength,
-              percentage: 0,
-            });
-            break;
-
-          case 'Progress':
-            downloaded += event.data.chunkLength || 0;
-            const percentage = contentLength > 0
-              ? Math.round((downloaded / contentLength) * 100)
-              : 0;
-            console.log(`[UpdateDialog] Progress: ${downloaded} / ${contentLength} bytes (${percentage}%)`);
-            setProgress({
-              downloaded,
-              total: contentLength,
-              percentage,
-            });
-            break;
-
-          case 'Finished':
-            console.log('[UpdateDialog] Download finished');
-            setProgress({
-              downloaded: contentLength,
-              total: contentLength,
-              percentage: 100,
-            });
-            break;
-        }
-      });
-
-      console.log('[UpdateDialog] Update installed successfully');
-      toast.success('Update installed successfully. The app will restart...');
-
-      // Mark download as complete before closing
-      setIsDownloading(false);
-
-      // Close dialog before relaunch
-      handleOpenChange(false);
-
-      // Relaunch the app
-      await relaunch();
-    } catch (err: any) {
-      console.error('Update failed:', err);
-      setError(err.message || 'Failed to download or install update');
-      setIsDownloading(false);
-      toast.error('Update failed: ' + (err.message || 'Unknown error'));
-    }
-  };
-
-  const formatDate = (dateString?: string) => {
-    if (!dateString) return '';
-    try {
-      return new Date(dateString).toLocaleDateString();
-    } catch {
-      return dateString;
-    }
-  };
-
-  // Prevent closing the dialog when downloading
-  const handleOpenChange = (newOpen: boolean) => {
-    // If trying to close while downloading, prevent it
-    if (!newOpen && isDownloading) {
+    // The recording state in context lags by up to one poll; ask the backend.
+    if (isRecording || (await invoke<boolean>('is_recording').catch(() => false))) {
+      setError('Stop the recording first. Installing restarts the app.');
       return;
     }
-    // Otherwise, allow normal close behavior
-    onOpenChange(newOpen);
-  };
-
-  // Prevent ESC key from closing dialog during download
-  const handleEscapeKeyDown = (event: KeyboardEvent) => {
-    if (isDownloading) {
-      event.preventDefault();
+    setBusy(true);
+    try {
+      if (!updateService.isDownloaded()) {
+        // A check from About or the tray finds the update without downloading it.
+        if (!updateInfo?.version) throw new Error('No update to install');
+        await updateService.checkForUpdates();
+        await updateService.download();
+        setReady(true);
+        onDownloaded?.();
+      }
+      await updateService.installAndRelaunch();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('Update failed:', err);
+      setError(`Update failed: ${message}`);
+      toast.error('Update failed', { description: message });
+      setBusy(false);
     }
   };
 
-  // Prevent outside clicks from closing dialog during download
-  const handleInteractOutside = (event: Event) => {
-    if (isDownloading) {
-      event.preventDefault();
-    }
+  const handleLater = () => {
+    if (updateInfo?.version) updateService.snooze(updateInfo.version);
+    onOpenChange(false);
+  };
+
+  const handleSkip = () => {
+    if (updateInfo?.version) updateService.skip(updateInfo.version);
+    onSkip?.();
+    onOpenChange(false);
+  };
+
+  // Closing mid-install would leave nothing to show the failure on.
+  const handleOpenChange = (next: boolean) => {
+    if (!next && busy) return;
+    onOpenChange(next);
   };
 
   if (!updateInfo?.available) {
     return null;
   }
 
+  const downloading = progress !== null && progress.percentage < 100 && !ready;
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         className="sm:max-w-[500px]"
-        onEscapeKeyDown={handleEscapeKeyDown}
-        onInteractOutside={handleInteractOutside}
+        onEscapeKeyDown={(e) => busy && e.preventDefault()}
+        onInteractOutside={(e) => busy && e.preventDefault()}
       >
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            {isDownloading ? (
-              <>
-                <Loader2 className="h-5 w-5 animate-spin text-blue-600" />
-                Downloading Update
-              </>
-            ) : error ? (
-              <>
-                <AlertCircle className="h-5 w-5 text-red-600" />
-                Update Error
-              </>
-            ) : (
-              <>
-                <Download className="h-5 w-5 text-blue-600" />
-                Update Available
-              </>
-            )}
-          </DialogTitle>
+          <DialogTitle>Version {updateInfo.version}{updateInfo.urgent ? ' (important fix)' : ''}</DialogTitle>
           <DialogDescription>
-            {isDownloading
-              ? 'Downloading the latest version...'
-              : error
-              ? 'An error occurred while updating'
-              : `A new version (${updateInfo.version}) is available`}
+            You have {updateInfo.currentVersion}.
+            {ready ? ' The update is downloaded and installs when the app restarts.' : ''}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 py-4">
-          {!isDownloading && !error && (
-            <>
-              <div className="space-y-2">
-                <div className="flex justify-between text-sm">
-                  <span className="text-muted-foreground">Current Version:</span>
-                  <span className="font-medium">{updateInfo.currentVersion}</span>
-                </div>
-                <div className="flex justify-between text-sm">
-                  <span className="text-muted-foreground">New Version:</span>
-                  <span className="font-medium text-blue-600">{updateInfo.version}</span>
-                </div>
-                {updateInfo.date && (
-                  <div className="flex justify-between text-sm">
-                    <span className="text-muted-foreground">Release Date:</span>
-                    <span className="font-medium">{formatDate(updateInfo.date)}</span>
-                  </div>
-                )}
-              </div>
-
-              {updateInfo.body && (
-                <div className="bg-gray-50 rounded-lg p-3 max-h-40 overflow-y-auto">
-                  <p className="text-sm text-gray-700 whitespace-pre-wrap">
-                    {updateInfo.body}
-                  </p>
-                </div>
-              )}
-            </>
+        <div className="space-y-4 py-2">
+          {updateInfo.body && (
+            <div className="bg-gray-50 rounded-lg p-3 max-h-48 overflow-y-auto">
+              <p className="text-sm text-gray-700 whitespace-pre-wrap">{updateInfo.body}</p>
+            </div>
           )}
 
-          {isDownloading && progress && (
-            <div className="space-y-2">
-              <div className="relative">
-                <div className="w-full bg-gray-200 rounded-full h-3">
-                  <div
-                    className="bg-blue-600 h-3 rounded-full transition-all duration-300 ease-out"
-                    style={{ width: `${Math.min(progress.percentage, 100)}%` }}
-                  />
-                </div>
-                <div className="flex justify-between text-xs text-gray-600 mt-1">
-                  <span>{Math.round(progress.percentage)}% complete</span>
-                  {progress.total > 0 && (
-                    <span>
-                      {formatBytes(progress.downloaded)} / {formatBytes(progress.total)}
-                    </span>
-                  )}
-                </div>
+          {downloading && progress && (
+            <div className="space-y-1">
+              <div className="w-full bg-gray-200 rounded-full h-2">
+                <div
+                  className="bg-blue-600 h-2 rounded-full transition-all duration-300 ease-out"
+                  style={{ width: `${Math.min(progress.percentage, 100)}%` }}
+                />
               </div>
-              <p className="text-sm text-muted-foreground text-center">
-                The app will restart automatically after installation
+              <p className="text-xs text-gray-600">
+                Downloading {progress.percentage}%
+                {progress.total > 0 && ` of ${formatBytes(progress.total)}`}
               </p>
             </div>
           )}
 
+          {isRecording && !error && (
+            <p className="text-sm text-gray-600">Installing restarts the app, so it waits until the recording stops.</p>
+          )}
+
           {error && (
-            <div className="bg-red-50 border border-red-200 rounded-lg p-3">
+            <div className="flex gap-2 bg-red-50 border border-red-200 rounded-lg p-3">
+              <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
               <p className="text-sm text-red-800">{error}</p>
             </div>
           )}
         </div>
 
-        <DialogFooter>
-          {!isDownloading && !error && (
-            <>
-              <Button variant="outline" onClick={() => handleOpenChange(false)}>
-                Later
-              </Button>
-              <Button onClick={handleDownloadAndInstall} className="bg-blue-600 hover:bg-blue-700">
-                <Download className="h-4 w-4 mr-2" />
-                Download & Install
-              </Button>
-            </>
-          )}
-          {error && (
-            <Button variant="outline" onClick={() => handleOpenChange(false)}>
-              Close
+        <DialogFooter className="gap-2 sm:justify-between">
+          {!updateInfo.urgent ? (
+            <Button variant="ghost" onClick={handleSkip} disabled={busy}>
+              Skip this version
             </Button>
+          ) : (
+            <span />
           )}
+          <div className="flex gap-2">
+            <Button variant="outline" onClick={handleLater} disabled={busy}>
+              Later
+            </Button>
+            <Button onClick={handleInstall} disabled={busy || isRecording} className="bg-blue-600 hover:bg-blue-700">
+              {busy && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+              {ready ? 'Restart to update' : 'Download and install'}
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

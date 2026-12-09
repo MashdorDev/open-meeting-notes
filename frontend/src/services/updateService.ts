@@ -1,8 +1,9 @@
 /**
  * Update Service
  *
- * Handles automatic software updates using Tauri updater plugin.
- * Provides update checking, downloading, and installation functionality.
+ * Checks for updates with the Tauri updater plugin, downloads them in the
+ * background, and installs only when asked. A meeting recorder must never
+ * restart on its own, so installing is always the user's click.
  */
 
 import { check, Update } from '@tauri-apps/plugin-updater';
@@ -15,7 +16,8 @@ export interface UpdateInfo {
   version?: string;
   date?: string;
   body?: string;
-  downloadUrl?: string;
+  /** Set by the release (`urgent` in update.json): shown even when snoozed or skipped. */
+  urgent?: boolean;
 }
 
 export interface UpdateProgress {
@@ -24,113 +26,158 @@ export interface UpdateProgress {
   percentage: number;
 }
 
-/**
- * Update Service
- * Singleton service for managing app updates
- */
+const SNOOZE_MS = 24 * 60 * 60 * 1000;
+const SKIPPED_KEY = 'update.skippedVersion';
+const SNOOZED_KEY = 'update.snoozed'; // JSON { version, until }
+const NOTIFIED_KEY = 'update.notifiedVersion';
+
 export class UpdateService {
-  private updateCheckInProgress = false;
-  private lastCheckTime: number | null = null;
-  private readonly CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
+  private pending: Update | null = null;
+  private checking: Promise<UpdateInfo> | null = null;
+  private downloading: Promise<void> | null = null;
+  private downloaded = false;
+  private progress: UpdateProgress | null = null;
+  private progressListeners = new Set<(p: UpdateProgress) => void>();
 
-  /**
-   * Check for available updates
-   * @param force Force check even if recently checked
-   * @returns Promise with update information
-   */
-  async checkForUpdates(force = false): Promise<UpdateInfo> {
-    // Prevent concurrent update checks
-    if (this.updateCheckInProgress) {
-      throw new Error('Update check already in progress');
+  /** Concurrent callers share one check. */
+  checkForUpdates(): Promise<UpdateInfo> {
+    if (!this.checking) {
+      this.checking = this.runCheck().finally(() => {
+        this.checking = null;
+      });
     }
+    return this.checking;
+  }
 
-    // Skip if checked recently (unless forced)
-    if (!force && this.lastCheckTime) {
-      const timeSinceLastCheck = Date.now() - this.lastCheckTime;
-      if (timeSinceLastCheck < this.CHECK_INTERVAL_MS) {
-        console.log('Skipping update check - checked recently');
-        return {
-          available: false,
-          currentVersion: await getVersion(),
-        };
-      }
+  private async runCheck(): Promise<UpdateInfo> {
+    const currentVersion = await getVersion();
+    const update = await check();
+    if (!update) {
+      return { available: false, currentVersion };
     }
+    // A newer release replaces one already downloaded.
+    if (this.pending && this.pending.version !== update.version) {
+      await this.pending.close().catch((e) => console.error('Failed to release the old update:', e));
+      this.downloaded = false;
+      this.downloading = null;
+      this.progress = null;
+    }
+    if (!this.pending || this.pending.version !== update.version) {
+      this.pending = update;
+    }
+    return {
+      available: true,
+      currentVersion,
+      version: update.version,
+      date: update.date,
+      body: update.body,
+      urgent: update.rawJson?.urgent === true,
+    };
+  }
 
-    this.updateCheckInProgress = true;
-    this.lastCheckTime = Date.now();
+  isDownloaded(): boolean {
+    return this.downloaded;
+  }
 
-    try {
-      const currentVersion = await getVersion();
-      const update = await check();
+  currentProgress(): UpdateProgress | null {
+    return this.progress;
+  }
 
-      if (update?.available) {
-        return {
-          available: true,
-          currentVersion,
-          version: update.version,
-          date: update.date,
-          body: update.body,
-        };
-      }
+  onProgress(listener: (p: UpdateProgress) => void): () => void {
+    this.progressListeners.add(listener);
+    return () => this.progressListeners.delete(listener);
+  }
 
-      return {
-        available: false,
-        currentVersion,
+  /** Downloads the pending update once; later calls wait on the same download. */
+  download(): Promise<void> {
+    const update = this.pending;
+    if (!update) {
+      return Promise.reject(new Error('No update to download'));
+    }
+    if (this.downloaded) {
+      return Promise.resolve();
+    }
+    if (!this.downloading) {
+      let total = 0;
+      let done = 0;
+      const report = (p: UpdateProgress) => {
+        this.progress = p;
+        this.progressListeners.forEach((l) => l(p));
       };
-    } catch (error) {
-      console.error('Failed to check for updates:', error);
-      throw error;
-    } finally {
-      this.updateCheckInProgress = false;
+      this.downloading = update
+        .download((event) => {
+          switch (event.event) {
+            case 'Started':
+              total = event.data.contentLength ?? 0;
+              report({ downloaded: 0, total, percentage: 0 });
+              break;
+            case 'Progress':
+              done += event.data.chunkLength;
+              report({ downloaded: done, total, percentage: total > 0 ? Math.round((done / total) * 100) : 0 });
+              break;
+            case 'Finished':
+              report({ downloaded: total, total, percentage: 100 });
+              break;
+          }
+        })
+        .then(() => {
+          this.downloaded = true;
+        })
+        .catch((e) => {
+          this.downloading = null;
+          this.progress = null;
+          throw e;
+        });
     }
+    return this.downloading;
   }
 
-  /**
-   * Download and install the available update
-   * @param update The update object from checkForUpdates
-   * @param onProgress Optional progress callback
-   * @returns Promise that resolves when download completes
-   */
-  async downloadAndInstall(
-    update: Update,
-    onProgress?: (progress: UpdateProgress) => void
-  ): Promise<void> {
-    try {
-      // Download the update
-      await update.download();
-
-      // Notify progress if callback provided
-      if (onProgress) {
-        onProgress({ downloaded: 100, total: 100, percentage: 100 });
-      }
-
-      // Install and relaunch
-      await update.install();
-      await relaunch();
-    } catch (error) {
-      console.error('Failed to download/install update:', error);
-      throw error;
+  /** Installs the downloaded update and restarts. On Windows the installer closes the app itself. */
+  async installAndRelaunch(): Promise<void> {
+    if (!this.pending) {
+      throw new Error('No update to install');
     }
+    await this.download();
+    await this.pending.install();
+    await relaunch();
   }
 
-  /**
-   * Get the current app version
-   * @returns Promise with version string
-   */
   async getCurrentVersion(): Promise<string> {
     return getVersion();
   }
 
-  /**
-   * Check if an update check was performed recently
-   * @returns true if checked within the interval
-   */
-  wasCheckedRecently(): boolean {
-    if (!this.lastCheckTime) return false;
-    const timeSinceLastCheck = Date.now() - this.lastCheckTime;
-    return timeSinceLastCheck < this.CHECK_INTERVAL_MS;
+  // Reminders: "Later" holds the toast back for a day, "Skip this version"
+  // until a newer one. Both live in localStorage so they survive restarts.
+
+  isSkipped(version: string): boolean {
+    return localStorage.getItem(SKIPPED_KEY) === version;
+  }
+
+  isSnoozed(version: string): boolean {
+    try {
+      const snoozed = JSON.parse(localStorage.getItem(SNOOZED_KEY) ?? 'null') as { version: string; until: number } | null;
+      return snoozed?.version === version && snoozed.until > Date.now();
+    } catch {
+      return false;
+    }
+  }
+
+  snooze(version: string): void {
+    localStorage.setItem(SNOOZED_KEY, JSON.stringify({ version, until: Date.now() + SNOOZE_MS }));
+  }
+
+  skip(version: string): void {
+    localStorage.setItem(SKIPPED_KEY, version);
+  }
+
+  /** True the first time it is asked for a version, so each one gets one system notification. */
+  claimNotification(version: string): boolean {
+    if (localStorage.getItem(NOTIFIED_KEY) === version) {
+      return false;
+    }
+    localStorage.setItem(NOTIFIED_KEY, version);
+    return true;
   }
 }
 
-// Export singleton instance
 export const updateService = new UpdateService();

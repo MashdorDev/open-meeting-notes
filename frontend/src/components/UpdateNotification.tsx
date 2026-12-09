@@ -1,47 +1,17 @@
-import React from 'react';
-import { Download } from 'lucide-react';
 import { toast } from 'sonner';
 import { UpdateInfo } from '@/services/updateService';
 
-let globalShowDialogCallback: (() => void) | null = null;
-
-export function setUpdateDialogCallback(callback: () => void) {
-  globalShowDialogCallback = callback;
-}
-
-export function showUpdateNotification(updateInfo: UpdateInfo, onUpdateClick?: () => void) {
-  const handleClick = () => {
-    if (onUpdateClick) {
-      onUpdateClick();
-    } else if (globalShowDialogCallback) {
-      globalShowDialogCallback();
-    }
-  };
-
-  toast.info(
-    <div className="flex items-center justify-between gap-4">
-      <div className="flex items-center gap-2">
-        <Download className="h-4 w-4" />
-        <div>
-          <p className="font-medium">Update Available</p>
-          <p className="text-sm text-muted-foreground">
-            Version {updateInfo.version} is now available
-          </p>
-        </div>
-      </div>
-      <button
-        onClick={(e) => {
-          e.stopPropagation();
-          handleClick();
-        }}
-        className="text-sm font-medium text-blue-600 hover:text-blue-700 underline"
-      >
-        View Details
-      </button>
-    </div>,
-    {
-      duration: 10000,
-      position: 'bottom-center',
-    }
-  );
+// The toast fades; the sidebar keeps a line about the update until it is
+// installed, so missing the toast costs nothing.
+export function showUpdateNotification(updateInfo: UpdateInfo, downloaded: boolean, onOpen: () => void) {
+  toast(`Version ${updateInfo.version} is ${downloaded ? 'ready' : 'available'}`, {
+    id: `update-${updateInfo.version}`,
+    description: downloaded ? 'Restart the app to install it.' : 'Download it from the update dialog.',
+    duration: 15000,
+    position: 'bottom-center',
+    action: {
+      label: 'Update',
+      onClick: onOpen,
+    },
+  });
 }

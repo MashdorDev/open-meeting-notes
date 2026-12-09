@@ -24,6 +24,8 @@ pub enum NotificationType {
     SystemError(String),
     /// A call app started using the microphone (call_detect).
     CallDetected,
+    /// A downloaded update, sent only while the window is hidden.
+    UpdateAvailable,
     Test, // For testing notifications
 }
 
@@ -38,6 +40,7 @@ impl NotificationType {
             Self::MeetingReminder(_) => "meeting_reminder",
             Self::SystemError(_) => "system_error",
             Self::CallDetected => "call_detected",
+            Self::UpdateAvailable => "update_available",
             Self::Test => "test",
         }
     }
