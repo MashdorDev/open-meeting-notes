@@ -253,6 +253,18 @@ pub async fn recover_audio_from_checkpoints(
         Ok(folded) => info!("Recovered the meeting's voices and folded {} one-line voices", folded),
         Err(e) => warn!("Failed to recover the meeting's voices: {}", e),
     }
+    // After the folds, which it applies. Never for the meeting being
+    // recorded: recovery can fall back to its folder, whose journal is in use.
+    let rebuilt = if super::recording_commands::live_meeting_folder().as_deref() == Some(folder_path.as_path()) {
+        Ok(None)
+    } else {
+        super::recording_saver::rebuild_transcripts_from_journal(&folder_path)
+    };
+    match rebuilt {
+        Ok(Some(lines)) => info!("Rebuilt transcripts.json from the journal ({} lines)", lines),
+        Ok(None) => {}
+        Err(e) => warn!("Failed to rebuild transcripts.json from the journal: {}", e),
+    }
 
     // Check if checkpoints directory exists
     if !checkpoints_dir.exists() {

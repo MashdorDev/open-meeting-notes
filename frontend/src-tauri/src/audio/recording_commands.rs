@@ -955,7 +955,13 @@ async fn stop_recording_for_session<R: Runtime>(
         Err(e) => {
             error!("❌ Failed to stop audio streams: {}", e);
             #[cfg(not(target_os = "linux"))]
-            return Err(format!("Failed to stop audio streams: {}", e));
+            {
+                // The final save does not run, and the lines so far are only in the journal.
+                if let Some(manager) = &manager_for_cleanup {
+                    manager.save_transcripts();
+                }
+                return Err(format!("Failed to stop audio streams: {}", e));
+            }
             #[cfg(target_os = "linux")]
             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true,
                 "message": format!("Some queued audio could not be preserved: {}. Saving the available recording.", e)}));
@@ -1506,6 +1512,11 @@ pub async fn get_meeting_folder_path() -> Result<Option<String>, String> {
     } else {
         Ok(None)
     }
+}
+
+/// The folder of the meeting being recorded, if any.
+pub fn live_meeting_folder() -> Option<std::path::PathBuf> {
+    RECORDING_MANAGER.lock().ok()?.as_ref()?.get_meeting_folder()
 }
 
 /// Get accumulated transcript segments from current recording session
