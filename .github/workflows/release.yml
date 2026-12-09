@@ -7,6 +7,14 @@ on:
         description: "Code-sign the macOS and Windows builds (needs the Apple and DigiCert secrets)"
         type: boolean
         default: false
+      notes:
+        description: "What changed, in a sentence or two for users (shown in the in-app update dialog)"
+        type: string
+        default: ""
+      urgent:
+        description: "Important fix: installed apps show the update dialog even when the user snoozed or skipped it"
+        type: boolean
+        default: false
 
 # Prevent duplicate releases
 concurrency:
@@ -106,6 +114,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.create-release.outputs.version }}
           RELEASE_ID: ${{ needs.create-release.outputs.release-id }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+          RELEASE_URGENT: ${{ inputs.urgent }}
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -148,7 +158,9 @@ jobs:
                   'url': f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{os.environ['VERSION']}/{quote(asset.name)}",
                   'signature': Path(str(asset) + '.sig').read_text().strip(),
               }
-          manifest = {'version': os.environ['VERSION'], 'notes': '', 'pub_date': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'), 'platforms': platforms}
+          manifest = {'version': os.environ['VERSION'], 'notes': os.environ.get('RELEASE_NOTES', ''), 'pub_date': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'), 'platforms': platforms}
+          if os.environ.get('RELEASE_URGENT') == 'true':
+              manifest['urgent'] = True
           (root / 'update.json').write_text(json.dumps(manifest, indent=2) + '\n')
           PYCODE
           upload_url=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.upload_url | split("{")[0]')
