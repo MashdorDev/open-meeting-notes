@@ -355,8 +355,10 @@ export default function RootLayout({
           </RecordingStateProvider>
         </AnalyticsProvider>
 
-        {/* Bottom-right: bottom-center sat on the recording controls. */}
-        <Toaster position="bottom-right" richColors closeButton />
+        {/* Bottom-right and raised above the recording controls (fixed at
+            bottom-12, about 60px tall), so a narrow window cannot put a
+            toast over Pause or Stop. */}
+        <Toaster position="bottom-right" offset={{ bottom: 128, right: 24 }} richColors closeButton />
       </body>
     </html>
   )
