@@ -355,7 +355,8 @@ export default function RootLayout({
           </RecordingStateProvider>
         </AnalyticsProvider>
 
-        <Toaster position="bottom-center" richColors closeButton />
+        {/* Bottom-right: bottom-center sat on the recording controls. */}
+        <Toaster position="bottom-right" richColors closeButton />
       </body>
     </html>
   )

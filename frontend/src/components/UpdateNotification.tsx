@@ -8,7 +8,6 @@ export function showUpdateNotification(updateInfo: UpdateInfo, downloaded: boole
     id: `update-${updateInfo.version}`,
     description: downloaded ? 'Restart the app to install it.' : 'Download it from the update dialog.',
     duration: 15000,
-    position: 'bottom-center',
     action: {
       label: 'Update',
       onClick: onOpen,
