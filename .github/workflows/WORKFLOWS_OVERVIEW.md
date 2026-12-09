@@ -141,7 +141,9 @@ This document provides a quick overview of all available CI/CD workflows in this
 - **Auto-increment versioning**: If tag exists, auto-increments (e.g., `0.1.1` -> `0.1.1.1` -> `0.1.1.2`, up to `.100`)
 
 **Triggers:**
-- Manual dispatch only
+- Manual dispatch only, with two inputs:
+  - `notes`: text shown in the app's update dialog (written to `update.json`)
+  - `urgent`: makes the app open the update dialog even for users who chose Later or Skip
 
 **Use When:**
 - Ready to publish a new version
