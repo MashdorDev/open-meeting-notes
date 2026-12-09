@@ -99,7 +99,8 @@ export function UpdateCheckProvider({ children }: { children: React.ReactNode })
     if (info.urgent) {
       if (recordingRef.current) setUrgentWaiting(true);
       else setShowDialog(true);
-    } else if (!updateService.isSnoozed(version)) {
+    } else if (!updateService.isSnoozed(version) && !recordingRef.current) {
+      // Not during a recording: the sidebar entry already says it.
       showUpdateNotification(info, updateService.isDownloaded(), handleShowDialog);
     }
     await notifyIfHidden(info);
