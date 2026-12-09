@@ -1,4 +1,5 @@
 import React, { useContext, useState, useEffect } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import { Switch } from '@/components/ui/switch';
 import { Button } from '@/components/ui/button';
 import { Info, Loader2, Copy, Check } from 'lucide-react';
@@ -94,7 +95,7 @@ export default function AnalyticsConsentSwitch() {
 
         // Identify user with enhanced properties immediately after init
         await Analytics.identify(userId, {
-          app_version: '0.5.0',
+          app_version: await getVersion(),
           platform: 'tauri',
           first_seen: new Date().toISOString(),
           os: navigator.platform,

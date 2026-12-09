@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, ReactNode, useRef, useState, createContext } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import Analytics from '@/lib/analytics';
 import { load } from '@tauri-apps/plugin-store';
 
@@ -93,7 +94,7 @@ export default function AnalyticsProvider({ children }: AnalyticsProviderProps) 
 
       // Identify user with enhanced properties immediately after init
       await Analytics.identify(userId, {
-        app_version: '0.5.0',
+        app_version: await getVersion(),
         platform: deviceInfo.platform,
         os_version: deviceInfo.os_version,
         architecture: deviceInfo.architecture,
