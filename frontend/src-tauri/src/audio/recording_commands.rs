@@ -1514,6 +1514,11 @@ pub async fn get_meeting_folder_path() -> Result<Option<String>, String> {
     }
 }
 
+/// The folder of the meeting being recorded, if any.
+pub fn live_meeting_folder() -> Option<std::path::PathBuf> {
+    RECORDING_MANAGER.lock().ok()?.as_ref()?.get_meeting_folder()
+}
+
 /// Get accumulated transcript segments from current recording session
 /// Used for syncing frontend state after page reload during active recording
 #[tauri::command]
