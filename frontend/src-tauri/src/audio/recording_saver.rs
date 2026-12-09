@@ -399,6 +399,15 @@ impl RecordingSaver {
         Ok(())
     }
 
+    /// Writes transcripts.json now, for a stop that fails before the final save.
+    pub fn save_transcripts(&self) {
+        if let Some(folder) = &self.meeting_folder {
+            if let Err(e) = self.write_transcripts_json(folder) {
+                error!("Failed to write transcripts: {}", e);
+            }
+        }
+    }
+
     /// Write transcripts.json from the lines in memory.
     fn write_transcripts_json(&self, folder: &Path) -> Result<()> {
         // Clone so the lock is not held during I/O.

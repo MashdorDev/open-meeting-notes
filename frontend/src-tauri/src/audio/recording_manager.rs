@@ -412,6 +412,10 @@ impl RecordingManager {
         self.recording_saver.apply_own_voice(labels);
     }
 
+    pub fn save_transcripts(&self) {
+        self.recording_saver.save_transcripts();
+    }
+
     /// Save recording after transcription is complete
     pub async fn save_recording_only<R: tauri::Runtime>(&mut self, app: &tauri::AppHandle<R>) -> Result<()> {
         debug!("Saving recording with transcript chunks");
