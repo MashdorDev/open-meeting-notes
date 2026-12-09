@@ -4,7 +4,7 @@ import React, { createContext, useContext, useState, useCallback, useEffect, use
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { updateService, UpdateInfo } from '@/services/updateService';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
+import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { toast } from 'sonner';
 import { UpdateDialog } from './UpdateDialog';
 import { showUpdateNotification } from './UpdateNotification';
@@ -13,6 +13,9 @@ import { showUpdateNotification } from './UpdateNotification';
 // releases until the next restart.
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 const FIRST_CHECK_DELAY_MS = 2000;
+// Restarting is only safe once a meeting is fully saved: capture stops
+// before the transcripts and the meeting row are written.
+const SAFE_TO_RESTART = new Set([RecordingStatus.IDLE, RecordingStatus.COMPLETED, RecordingStatus.ERROR]);
 
 interface UpdateCheckContextType {
   /** The update to offer, or null when there is none (or it was skipped). */
@@ -27,7 +30,8 @@ interface UpdateCheckContextType {
 const UpdateCheckContext = createContext<UpdateCheckContextType | undefined>(undefined);
 
 export function UpdateCheckProvider({ children }: { children: React.ReactNode }) {
-  const { isRecording } = useRecordingState();
+  const { isRecording: capturing, status } = useRecordingState();
+  const isRecording = capturing || !SAFE_TO_RESTART.has(status);
   const [showDialog, setShowDialog] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [isReady, setIsReady] = useState(false);

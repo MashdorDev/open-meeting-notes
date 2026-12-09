@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import {
@@ -17,7 +17,7 @@ interface UpdateDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   updateInfo: UpdateInfo | null;
-  /** Installing restarts the app, which would cut a recording. */
+  /** Recording or saving a meeting: installing restarts the app, which would lose it. */
   isRecording: boolean;
   onDownloaded?: () => void;
   onSkip?: () => void;
@@ -28,6 +28,8 @@ export function UpdateDialog({ open, onOpenChange, updateInfo, isRecording, onDo
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const recordingRef = useRef(isRecording);
+  recordingRef.current = isRecording;
 
   useEffect(() => {
     if (!open) return;
@@ -37,10 +39,13 @@ export function UpdateDialog({ open, onOpenChange, updateInfo, isRecording, onDo
     return updateService.onProgress(setProgress);
   }, [open, updateInfo]);
 
+  // The context lags the backend by up to one poll, so ask both.
+  const recordingNow = async () =>
+    recordingRef.current || (await invoke<boolean>('is_recording').catch(() => false));
+
   const handleInstall = async () => {
     setError(null);
-    // The recording state in context lags by up to one poll; ask the backend.
-    if (isRecording || (await invoke<boolean>('is_recording').catch(() => false))) {
+    if (await recordingNow()) {
       setError('Stop the recording first. Installing restarts the app.');
       return;
     }
@@ -53,6 +58,12 @@ export function UpdateDialog({ open, onOpenChange, updateInfo, isRecording, onDo
         await updateService.download();
         setReady(true);
         onDownloaded?.();
+      }
+      // A recording can start during a long download (tray, call detection).
+      if (await recordingNow()) {
+        setError('A recording started. The update installs after it is saved.');
+        setBusy(false);
+        return;
       }
       await updateService.installAndRelaunch();
     } catch (err: unknown) {

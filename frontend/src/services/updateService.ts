@@ -35,7 +35,8 @@ export class UpdateService {
   private pending: Update | null = null;
   private checking: Promise<UpdateInfo> | null = null;
   private downloading: Promise<void> | null = null;
-  private downloaded = false;
+  private downloadingFor: Update | null = null;
+  private downloadedFor: Update | null = null;
   private progress: UpdateProgress | null = null;
   private progressListeners = new Set<(p: UpdateProgress) => void>();
 
@@ -58,8 +59,6 @@ export class UpdateService {
     // A newer release replaces one already downloaded.
     if (this.pending && this.pending.version !== update.version) {
       await this.pending.close().catch((e) => console.error('Failed to release the old update:', e));
-      this.downloaded = false;
-      this.downloading = null;
       this.progress = null;
     }
     if (!this.pending || this.pending.version !== update.version) {
@@ -76,7 +75,7 @@ export class UpdateService {
   }
 
   isDownloaded(): boolean {
-    return this.downloaded;
+    return this.pending !== null && this.downloadedFor === this.pending;
   }
 
   currentProgress(): UpdateProgress | null {
@@ -94,17 +93,19 @@ export class UpdateService {
     if (!update) {
       return Promise.reject(new Error('No update to download'));
     }
-    if (this.downloaded) {
+    if (this.downloadedFor === update) {
       return Promise.resolve();
     }
-    if (!this.downloading) {
+    if (!this.downloading || this.downloadingFor !== update) {
       let total = 0;
       let done = 0;
       const report = (p: UpdateProgress) => {
+        if (this.pending !== update) return;
         this.progress = p;
         this.progressListeners.forEach((l) => l(p));
       };
-      this.downloading = update
+      this.downloadingFor = update;
+      const downloading: Promise<void> = update
         .download((event) => {
           switch (event.event) {
             case 'Started':
@@ -121,13 +122,17 @@ export class UpdateService {
           }
         })
         .then(() => {
-          this.downloaded = true;
+          this.downloadedFor = update;
         })
         .catch((e) => {
-          this.downloading = null;
-          this.progress = null;
+          if (this.downloading === downloading) {
+            this.downloading = null;
+            this.downloadingFor = null;
+            this.progress = null;
+          }
           throw e;
         });
+      this.downloading = downloading;
     }
     return this.downloading;
   }
