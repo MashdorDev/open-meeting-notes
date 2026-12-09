@@ -311,6 +311,8 @@ impl<R: Runtime> NotificationManager<R> {
             // Gated by consent and Do Not Disturb above, and by its own switch
             // in Settings > Recordings (call detection).
             NotificationType::CallDetected => true,
+            // Once per version, and only while the window is hidden.
+            NotificationType::UpdateAvailable => true,
             NotificationType::Test => true, // Always show test notifications
         }
     }

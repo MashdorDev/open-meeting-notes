@@ -3,8 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
 import Image from 'next/image';
 import AnalyticsConsentSwitch from "./AnalyticsConsentSwitch";
-import { UpdateDialog } from "./UpdateDialog";
-import { updateService, UpdateInfo } from '@/services/updateService';
+import { useUpdateCheckContext } from './UpdateCheckProvider';
 import { Button } from './ui/button';
 import { Loader2, CheckCircle2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -12,9 +11,7 @@ import { toast } from 'sonner';
 
 export function About() {
     const [currentVersion, setCurrentVersion] = useState<string>('');
-    const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-    const [isChecking, setIsChecking] = useState(false);
-    const [showUpdateDialog, setShowUpdateDialog] = useState(false);
+    const { updateInfo, isChecking, checkForUpdates, showUpdateDialog } = useUpdateCheckContext();
 
     useEffect(() => {
         // Get current version on mount
@@ -30,20 +27,13 @@ export function About() {
     };
 
     const handleCheckForUpdates = async () => {
-        setIsChecking(true);
-        try {
-            const info = await updateService.checkForUpdates(true);
-            setUpdateInfo(info);
-            if (info.available) {
-                setShowUpdateDialog(true);
-            } else {
-                toast.success('You are running the latest version');
-            }
-        } catch (error: any) {
-            console.error('Failed to check for updates:', error);
-            toast.error('Failed to check for updates: ' + (error.message || 'Unknown error'));
-        } finally {
-            setIsChecking(false);
+        const info = await checkForUpdates();
+        if (info?.available) {
+            showUpdateDialog();
+        } else if (info) {
+            toast.success('You are running the latest version');
+        } else {
+            toast.error('Could not check for updates');
         }
     };
 
@@ -112,13 +102,6 @@ export function About() {
                 </button>
             </div>
             <AnalyticsConsentSwitch />
-
-            {/* Update Dialog */}
-            <UpdateDialog
-                open={showUpdateDialog}
-                onOpenChange={setShowUpdateDialog}
-                updateInfo={updateInfo}
-            />
         </div>
 
     )
