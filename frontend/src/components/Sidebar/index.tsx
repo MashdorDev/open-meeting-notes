@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import { ChevronDown, ChevronRight, File, Settings, ChevronLeftCircle, ChevronRightCircle, Calendar, StickyNote, Home, Trash2, Mic, Square, Plus, Search, Pencil, NotebookPen, SearchIcon, X, Upload } from 'lucide-react';
 import { SyncStatusLine } from './SyncStatusLine';
 import { useRouter, usePathname } from 'next/navigation';
@@ -43,6 +44,10 @@ interface SidebarItem {
 const Sidebar: React.FC = () => {
   const router = useRouter();
   const pathname = usePathname();
+  const [appVersion, setAppVersion] = useState('');
+  useEffect(() => {
+    getVersion().then(setAppVersion).catch((e) => console.error('Failed to read the app version:', e));
+  }, []);
   const {
     currentMeeting,
     setCurrentMeeting,
@@ -815,9 +820,11 @@ const Sidebar: React.FC = () => {
             </button>
             <FeedbackLink isCollapsed={isCollapsed} />
             <SyncStatusLine />
-            <div className="w-full flex items-center justify-center px-3 py-1 text-xs text-gray-400">
-              v0.5.0
-            </div>
+            {appVersion && (
+              <div className="w-full flex items-center justify-center px-3 py-1 text-xs text-gray-400">
+                v{appVersion}
+              </div>
+            )}
           </div>
         )}
       </div>
