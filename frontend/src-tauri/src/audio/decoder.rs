@@ -481,8 +481,6 @@ pub fn decode_audio_file_with_progress(
 
     // Decode all packets
     let mut all_samples: Vec<f32> = Vec::new();
-    // Reserved once below from the track's length: growing by doubling held
-    // up to 1.5 times the audio while it copied.
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     // Calculate expected samples for progress tracking
@@ -490,11 +488,6 @@ pub fn decode_audio_file_with_progress(
         .map(|frames| frames as f64 / sample_rate as f64);
     let expected_samples = expected_duration
         .map(|dur| (dur * sample_rate as f64 * channels as f64) as usize);
-
-    // A file can claim any length: a failed reservation just grows as before.
-    if let Some(expected) = expected_samples {
-        let _ = all_samples.try_reserve(expected.saturating_add(sample_rate as usize * channels as usize));
-    }
 
     let mut last_progress = 0u32;
 
@@ -547,6 +540,14 @@ pub fn decode_audio_file_with_progress(
                             sample_rate, actual_rate
                         );
                         sample_rate = actual_rate;
+                    }
+                    // Reserved once, from the track's length at the rates
+                    // corrected above: growing by doubling held up to 1.5
+                    // times the audio while it copied. A file can claim any
+                    // length, so a failed reservation just grows as before.
+                    if let Some(seconds) = expected_duration {
+                        let wanted = (seconds * sample_rate as f64 * channels as f64) as usize;
+                        let _ = all_samples.try_reserve(wanted.saturating_add(sample_rate as usize * channels as usize));
                     }
                     sample_buf = Some(SampleBuffer::<f32>::new(duration, spec));
                 }
