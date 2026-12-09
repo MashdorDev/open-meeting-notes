@@ -45,12 +45,14 @@ impl DecodedAudio {
     /// Performs mono conversion, normalization, and resampling. Large files
     /// (>5 min at 48kHz) use chunked sinc resampling to keep memory bounded
     /// while preserving audio quality for downstream VAD and transcription.
-    pub fn to_whisper_format(&self) -> Vec<f32> {
+    /// Consumes the decoded audio, so a mono file is converted in place
+    /// rather than copied (a 78-minute recording held two 900 MB copies).
+    pub fn to_whisper_format(self) -> Vec<f32> {
         self.to_whisper_format_with_progress(None)
     }
 
     /// Convert decoded audio to Whisper format with optional progress callback
-    pub fn to_whisper_format_with_progress(&self, progress_callback: Option<ProgressCallback>) -> Vec<f32> {
+    pub fn to_whisper_format_with_progress(self, progress_callback: Option<ProgressCallback>) -> Vec<f32> {
         // Step 1: Convert to mono if needed
         let mono_samples = if self.channels > 1 {
             info!(
@@ -60,7 +62,7 @@ impl DecodedAudio {
             );
             audio_to_mono(&self.samples, self.channels)
         } else {
-            self.samples.clone()
+            self.samples
         };
 
         // Step 1.5: Normalize samples to valid range (-1.0 to 1.0)
@@ -479,6 +481,8 @@ pub fn decode_audio_file_with_progress(
 
     // Decode all packets
     let mut all_samples: Vec<f32> = Vec::new();
+    // Reserved once below from the track's length: growing by doubling held
+    // up to 1.5 times the audio while it copied.
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     // Calculate expected samples for progress tracking
@@ -486,6 +490,11 @@ pub fn decode_audio_file_with_progress(
         .map(|frames| frames as f64 / sample_rate as f64);
     let expected_samples = expected_duration
         .map(|dur| (dur * sample_rate as f64 * channels as f64) as usize);
+
+    // A file can claim any length: a failed reservation just grows as before.
+    if let Some(expected) = expected_samples {
+        let _ = all_samples.try_reserve(expected.saturating_add(sample_rate as usize * channels as usize));
+    }
 
     let mut last_progress = 0u32;
 
