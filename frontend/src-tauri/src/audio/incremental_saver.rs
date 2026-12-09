@@ -253,6 +253,12 @@ pub async fn recover_audio_from_checkpoints(
         Ok(folded) => info!("Recovered the meeting's voices and folded {} one-line voices", folded),
         Err(e) => warn!("Failed to recover the meeting's voices: {}", e),
     }
+    // After the folds, which it applies.
+    match super::recording_saver::rebuild_transcripts_from_journal(&folder_path) {
+        Ok(Some(lines)) => info!("Rebuilt transcripts.json from the journal ({} lines)", lines),
+        Ok(None) => {}
+        Err(e) => warn!("Failed to rebuild transcripts.json from the journal: {}", e),
+    }
 
     // Check if checkpoints directory exists
     if !checkpoints_dir.exists() {
