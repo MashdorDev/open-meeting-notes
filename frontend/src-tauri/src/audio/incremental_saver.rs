@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use log::{info, warn, error};
 use super::encode::encode_single_audio;
@@ -234,6 +234,34 @@ pub struct AudioRecoveryStatus {
     pub message: String,
 }
 
+/// Marks a recovered meeting's metadata.json completed, with the recovered
+/// audio's length when known. Left alone when the file is missing or unreadable.
+fn mark_recovered(folder: &Path, duration_seconds: Option<f64>) {
+    let path = folder.join("metadata.json");
+    let Some(mut value) = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return;
+    };
+    let Some(obj) = value.as_object_mut() else { return };
+    obj.insert("status".to_string(), serde_json::json!("completed"));
+    if obj.get("completed_at").map_or(true, |v| v.is_null()) {
+        obj.insert("completed_at".to_string(), serde_json::json!(chrono::Utc::now().to_rfc3339()));
+    }
+    if let Some(seconds) = duration_seconds {
+        obj.insert("duration_seconds".to_string(), serde_json::json!(seconds));
+    }
+    let temp = folder.join(".metadata.json.tmp");
+    let written = serde_json::to_vec_pretty(&value)
+        .map_err(std::io::Error::from)
+        .and_then(|bytes| std::fs::write(&temp, bytes))
+        .and_then(|_| std::fs::rename(&temp, &path));
+    if let Err(e) = written {
+        warn!("Failed to mark the recovered meeting completed: {}", e);
+    }
+}
+
 /// Recover audio from checkpoint files
 /// This is called by the transcript recovery system to merge audio chunks after a crash
 #[tauri::command]
@@ -255,7 +283,8 @@ pub async fn recover_audio_from_checkpoints(
     }
     // After the folds, which it applies. Never for the meeting being
     // recorded: recovery can fall back to its folder, whose journal is in use.
-    let rebuilt = if super::recording_commands::live_meeting_folder().as_deref() == Some(folder_path.as_path()) {
+    let live = super::recording_commands::live_meeting_folder().as_deref() == Some(folder_path.as_path());
+    let rebuilt = if live {
         Ok(None)
     } else {
         super::recording_saver::rebuild_transcripts_from_journal(&folder_path)
@@ -264,6 +293,11 @@ pub async fn recover_audio_from_checkpoints(
         Ok(Some(lines)) => info!("Rebuilt transcripts.json from the journal ({} lines)", lines),
         Ok(None) => {}
         Err(e) => warn!("Failed to rebuild transcripts.json from the journal: {}", e),
+    }
+    // Recovery saves the meeting, so the folder stops claiming a recording.
+    // Not the live one: recovery can fall back to its folder.
+    if !live {
+        mark_recovered(&folder_path, None);
     }
 
     // Check if checkpoints directory exists
@@ -356,6 +390,9 @@ pub async fn recover_audio_from_checkpoints(
             let _ = std::fs::remove_file(concat_file_path);
 
             info!("Successfully recovered audio from {} checkpoints", chunk_count);
+            if !live {
+                mark_recovered(&folder_path, Some(estimated_duration));
+            }
 
             Ok(AudioRecoveryStatus {
                 status: "success".to_string(),
@@ -490,5 +527,31 @@ mod tests {
         let result = saver.finalize().await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("No audio checkpoints"));
+    }
+}
+
+#[cfg(test)]
+mod recovered_metadata_tests {
+    use super::mark_recovered;
+
+    #[test]
+    fn a_recovered_meeting_is_marked_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.json");
+        std::fs::write(&path, r#"{"status":"recording","completed_at":null,"duration_seconds":null,"meeting_name":"Standup"}"#).unwrap();
+        mark_recovered(dir.path(), None);
+        mark_recovered(dir.path(), Some(42.5));
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["status"], "completed");
+        assert!(value["completed_at"].is_string());
+        assert_eq!(value["duration_seconds"], 42.5);
+        assert_eq!(value["meeting_name"], "Standup");
+    }
+
+    #[test]
+    fn a_folder_without_metadata_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        mark_recovered(dir.path(), Some(1.0));
+        assert!(!dir.path().join("metadata.json").exists());
     }
 }
