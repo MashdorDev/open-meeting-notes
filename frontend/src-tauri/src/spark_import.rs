@@ -19,6 +19,7 @@ use crate::audio::common::{create_transcript_segments, write_transcripts_json};
 use crate::audio::import::create_meeting_with_transcripts;
 use crate::audio::recording_preferences::get_default_recordings_folder;
 use crate::database::repositories::summary::SummaryProcessesRepository;
+use crate::database::repositories::transcript_chunk::TranscriptChunksRepository;
 use crate::state::AppState;
 
 const PAGE_SIZE: u32 = 20;
@@ -321,7 +322,11 @@ async fn import_meeting<R: Runtime>(app: &AppHandle<R>, spark_id: i64) -> Result
     let summary = summary_markdown(&meeting);
     if !summary.is_empty() {
         let started_at = Utc::now();
+        let transcript_text = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
         let saved = async {
+            // The summary page only reads a summary that has a transcript_chunks row.
+            TranscriptChunksRepository::save_transcript_data(pool, &meeting_id, &transcript_text, "spark", "spark", 0, 0)
+                .await?;
             SummaryProcessesRepository::create_or_reset_process(pool, &meeting_id, started_at).await?;
             SummaryProcessesRepository::update_process_completed(
                 pool,
@@ -334,8 +339,10 @@ async fn import_meeting<R: Runtime>(app: &AppHandle<R>, spark_id: i64) -> Result
             .await
         }
         .await;
-        if let Err(e) = saved {
-            warn!("Imported {meeting_id} without Spark's summary: {e}");
+        match saved {
+            Ok(true) => {}
+            Ok(false) => warn!("Imported {meeting_id} without Spark's summary: the summary row was not pending"),
+            Err(e) => warn!("Imported {meeting_id} without Spark's summary: {e}"),
         }
     }
 
