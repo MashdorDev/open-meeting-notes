@@ -54,6 +54,7 @@ pub mod groq;
 pub mod openrouter;
 pub mod parakeet_engine;
 pub mod state;
+pub mod spark_import;
 pub mod summary;
 pub mod sync;
 mod sync_files;
@@ -994,6 +995,8 @@ pub fn run() {
             audio::import::start_import_audio_command,
             audio::import::cancel_import_command,
             audio::import::is_import_in_progress_command,
+            spark_import::list_spark_meetings,
+            spark_import::import_spark_meeting,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
