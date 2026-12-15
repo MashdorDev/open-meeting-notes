@@ -194,6 +194,7 @@ export function TranscriptPanel({
           meetingId={meetingId}
           meetingFolderPath={meetingFolderPath}
           onRefetchTranscripts={onRefetchTranscripts}
+          hasAudio={hasAudio}
         />
         {meetingId && !isRecording && (
           <MeetingAudioPlayer
