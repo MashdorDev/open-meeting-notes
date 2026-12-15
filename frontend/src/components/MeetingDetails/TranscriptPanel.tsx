@@ -107,6 +107,7 @@ export function TranscriptPanel({
   }, [meetingId, namesSaved, namesFound]);
   const audioRef = useRef<HTMLAudioElement>(null);
   const [hasAudio, setHasAudio] = useState(false);
+  const [hasRecording, setHasRecording] = useState(false);
   const [playhead, setPlayhead] = useState<number | null>(null);
   // Bumped on each play or seek, so the list follows playback again after
   // Dor scrolled away.
@@ -194,13 +195,14 @@ export function TranscriptPanel({
           meetingId={meetingId}
           meetingFolderPath={meetingFolderPath}
           onRefetchTranscripts={onRefetchTranscripts}
-          hasAudio={hasAudio}
+          hasRecording={hasRecording}
         />
         {meetingId && !isRecording && (
           <MeetingAudioPlayer
             meetingId={meetingId}
             audioRef={audioRef}
             onAvailable={setHasAudio}
+            onRecordingFound={setHasRecording}
             onPlayhead={setPlayhead}
             onPlayOrSeek={resumeFollowing}
           />

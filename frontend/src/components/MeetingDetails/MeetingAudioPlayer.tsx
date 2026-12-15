@@ -8,6 +8,8 @@ interface MeetingAudioPlayerProps {
   audioRef: RefObject<HTMLAudioElement>;
   /** Whether a playable recording is on show, so lines can offer seeking. */
   onAvailable: (available: boolean) => void;
+  /** Whether the meeting has a recording on disk, whether or not it plays here. */
+  onRecordingFound: (found: boolean) => void;
   /** The playback position in seconds, on every time update and seek. */
   onPlayhead: (seconds: number) => void;
   /** On every play and seek, so the transcript follows playback again. */
@@ -18,7 +20,7 @@ interface MeetingAudioPlayerProps {
 const PLAYHEAD_STEP_SECONDS = 0.05;
 
 /** Plays the meeting's saved recording; renders nothing when none was saved. */
-export function MeetingAudioPlayer({ meetingId, audioRef, onAvailable, onPlayhead, onPlayOrSeek }: MeetingAudioPlayerProps) {
+export function MeetingAudioPlayer({ meetingId, audioRef, onAvailable, onRecordingFound, onPlayhead, onPlayOrSeek }: MeetingAudioPlayerProps) {
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -39,6 +41,7 @@ export function MeetingAudioPlayer({ meetingId, audioRef, onAvailable, onPlayhea
   }, [meetingId]);
 
   useEffect(() => onAvailable(!!src && !failed), [src, failed, onAvailable]);
+  useEffect(() => onRecordingFound(!!src), [src, onRecordingFound]);
 
   // timeupdate fires about four times a second, too coarse to follow single
   // words, so while playing the position is read every frame instead.
