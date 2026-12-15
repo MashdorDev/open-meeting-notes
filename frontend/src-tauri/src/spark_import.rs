@@ -3,7 +3,8 @@
 // Spark gives text only: a summary, notes and a transcript whose lines start
 // with an offset (`MM:SS` or `HH:MM:SS`) and carry no speaker labels. Each
 // Spark meeting becomes a meeting whose id is derived from the Spark id, so a
-// second import of the same meeting opens the first one instead of copying it.
+// second import of the same meeting opens the first one instead of copying it,
+// and two devices that import it end up with one meeting after sync.
 
 use std::collections::HashSet;
 
@@ -21,7 +22,6 @@ use crate::database::repositories::summary::SummaryProcessesRepository;
 use crate::state::AppState;
 
 const PAGE_SIZE: u32 = 20;
-const ID_PREFIX: &str = "meeting-spark-";
 
 #[derive(Debug, Deserialize)]
 struct SparkMeetingList {
@@ -90,12 +90,40 @@ pub struct SparkImportResult {
     pub already_imported: bool,
 }
 
+// Sync names a meeting's folder on other devices from the first 8 characters
+// after "meeting-", so the Spark id goes first.
 fn meeting_id_for(spark_id: i64) -> String {
-    format!("{ID_PREFIX}{spark_id}")
+    format!("meeting-{spark_id}-spark")
+}
+
+/// An app opened from the Dock gets launchd's PATH, which leaves out where
+/// command line tools are usually installed, so ask the user's login shell.
+#[cfg(target_os = "macos")]
+fn spark_program() -> std::ffi::OsString {
+    static PROGRAM: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+            std::process::Command::new(shell)
+                .args(["-lc", "command -v spark"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| "spark".to_string())
+                .into()
+        })
+        .clone()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spark_program() -> std::ffi::OsString {
+    "spark".into()
 }
 
 async fn run_spark(args: &[&str]) -> Result<serde_json::Value> {
-    let mut command = tokio::process::Command::new("spark");
+    let mut command = tokio::process::Command::new(spark_program());
     command.args(args).arg("--json").kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
@@ -223,12 +251,22 @@ async fn import_meeting<R: Runtime>(app: &AppHandle<R>, spark_id: i64) -> Result
     let pool = state.db_manager.pool();
     let meeting_id = meeting_id_for(spark_id);
 
-    let existing: Option<(String,)> = sqlx::query_as("SELECT id FROM meetings WHERE id = ?")
-        .bind(&meeting_id)
-        .fetch_optional(pool)
-        .await?;
-    if existing.is_some() {
-        return Ok(SparkImportResult { meeting_id, segments_count: 0, already_imported: true });
+    let existing: Option<(bool,)> = sqlx::query_as(
+        "SELECT id IN (SELECT meeting_id FROM sync_trash) FROM meetings WHERE id = ?",
+    )
+    .bind(&meeting_id)
+    .fetch_optional(pool)
+    .await?;
+    match existing {
+        Some((true,)) => {
+            return Err(anyhow!(
+                "This meeting was deleted on another device. It can be imported again once the deletion has synced."
+            ))
+        }
+        Some((false,)) => {
+            return Ok(SparkImportResult { meeting_id, segments_count: 0, already_imported: true })
+        }
+        None => {}
     }
 
     let id_arg = spark_id.to_string();
@@ -247,14 +285,18 @@ async fn import_meeting<R: Runtime>(app: &AppHandle<R>, spark_id: i64) -> Result
     }
 
     let mut segments = create_transcript_segments(&parsed);
-    for segment in &mut segments {
+    for (n, segment) in segments.iter_mut().enumerate() {
+        // Same ids on every device, so sync merges the lines instead of doubling them.
+        segment.id = format!("transcript-spark-{spark_id}-{n}");
         let offset_ms = (segment.audio_start_time.unwrap_or(0.0) * 1000.0) as i64;
         segment.timestamp = (meeting.date + Duration::milliseconds(offset_ms)).to_rfc3339();
     }
     let fixes = crate::audio::transcription::word_fixes::load(app);
     crate::audio::transcription::word_fixes::apply_to_segments(&mut segments, &fixes);
 
-    let folder = create_meeting_folder(&get_default_recordings_folder(), &meeting.title, false)?;
+    // The Spark id keeps two same-named meetings imported in one minute apart.
+    let folder_name = format!("{} spark-{spark_id}", meeting.title);
+    let folder = create_meeting_folder(&get_default_recordings_folder(), &folder_name, false)?;
     if let Err(e) = create_meeting_with_transcripts(
         pool,
         &meeting_id,
@@ -315,7 +357,9 @@ pub async fn list_spark_meetings<R: Runtime>(
 
     let state = app.try_state::<AppState>().ok_or("App state not available")?;
     let imported: HashSet<String> =
-        sqlx::query_scalar::<_, String>("SELECT id FROM meetings WHERE id LIKE 'meeting-spark-%'")
+        sqlx::query_scalar::<_, String>(
+            "SELECT id FROM meetings WHERE id LIKE 'meeting-%-spark' AND id NOT IN (SELECT meeting_id FROM sync_trash)",
+        )
             .fetch_all(state.db_manager.pool())
             .await
             .map_err(|e| e.to_string())?
