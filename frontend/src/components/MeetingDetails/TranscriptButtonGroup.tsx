@@ -24,6 +24,8 @@ interface TranscriptButtonGroupProps {
   meetingId?: string;
   meetingFolderPath?: string | null;
   onRefetchTranscripts?: () => Promise<void>;
+  // Enhance and Improve transcribe the audio again; a Spark import has none.
+  hasRecording: boolean;
 }
 
 
@@ -34,6 +36,7 @@ export function TranscriptButtonGroup({
   meetingId,
   meetingFolderPath,
   onRefetchTranscripts,
+  hasRecording,
 }: TranscriptButtonGroupProps) {
   const { betaFeatures, transcriptModelConfig } = useConfig();
   const [showRetranscribeDialog, setShowRetranscribeDialog] = useState(false);
@@ -170,7 +173,7 @@ export function TranscriptButtonGroup({
           <span className="hidden @[22rem]:inline">Recording</span>
         </Button>
 
-        {betaFeatures.importAndRetranscribe && meetingId && meetingFolderPath && (
+        {betaFeatures.importAndRetranscribe && hasRecording && meetingId && meetingFolderPath && (
           <Button
             size="sm"
             variant="outline"
@@ -186,7 +189,7 @@ export function TranscriptButtonGroup({
           </Button>
         )}
 
-        {meetingId && meetingFolderPath && !hasLiveText && transcriptModelConfig.provider === 'parakeet' && (
+        {hasRecording && meetingId && meetingFolderPath && !hasLiveText && transcriptModelConfig.provider === 'parakeet' && (
           <Button
             size="sm"
             variant="outline"
