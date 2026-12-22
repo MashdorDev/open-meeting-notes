@@ -14,6 +14,12 @@ const nextConfig = {
   basePath: '',
   assetPrefix: '/',
 
+  // Drop console.log/info/debug from production builds, keep warnings and errors
+  compiler: {
+    removeConsole:
+      process.env.NODE_ENV === 'production' ? { exclude: ['error', 'warn'] } : false,
+  },
+
   // Add webpack configuration for Tauri
   webpack: (config, { isServer }) => {
     if (!isServer) {
