@@ -1038,10 +1038,7 @@ pub fn run() {
 
                         // Ends a caption reader still running, which undoes the
                         // accessibility switch it may have set on a browser.
-                        let captions = crate::meeting_captions::stop();
-                        if tokio::time::timeout(std::time::Duration::from_secs(2), captions).await.is_err() {
-                            log::warn!("Caption reader did not stop within 2 s");
-                        }
+                        crate::meeting_captions::stop().await;
                     });
                     log::info!("Application cleanup complete");
                 }
