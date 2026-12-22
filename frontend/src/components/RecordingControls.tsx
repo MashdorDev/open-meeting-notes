@@ -250,14 +250,29 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     };
   }, []);
 
+  // The page passes new callbacks on every render; the listeners below are
+  // registered once and call the latest ones.
+  const onRecordingStopRef = useRef(onRecordingStop);
+  const onTranscriptionErrorRef = useRef(onTranscriptionError);
+  useEffect(() => {
+    onRecordingStopRef.current = onRecordingStop;
+    onTranscriptionErrorRef.current = onTranscriptionError;
+  }, [onRecordingStop, onTranscriptionError]);
+
   useEffect(() => {
     console.log('Setting up recording event listeners');
-    let unsubscribes: (() => void)[] = [];
+    let cancelled = false;
+    const unsubscribes: (() => void)[] = [];
+    // Cleanup can run while a listen() is still pending; drop that one here.
+    const track = (unsubscribe: () => void) => {
+      if (cancelled) unsubscribe();
+      else unsubscribes.push(unsubscribe);
+    };
 
     const setupListeners = async () => {
       try {
         // Transcript error listener - handles both regular and actionable errors
-        const transcriptErrorUnsubscribe = await listen('transcript-error', (event) => {
+        track(await listen('transcript-error', (event) => {
           console.log('transcript-error event received:', event);
           console.error('Transcription error received:', event.payload);
           const errorMessage = event.payload as string;
@@ -272,14 +287,12 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           });
           setIsProcessing(false);
           console.log('Calling onRecordingStop(false) due to transcript error');
-          onRecordingStop(false);
-          if (onTranscriptionError) {
-            onTranscriptionError(errorMessage);
-          }
-        });
+          onRecordingStopRef.current(false);
+          onTranscriptionErrorRef.current?.(errorMessage);
+        }));
 
         // Transcription error listener - handles structured error objects with actionable flag
-        const transcriptionErrorUnsubscribe = await listen<TranscriptionErrorPayload>('transcription-error', (event) => {
+        track(await listen<TranscriptionErrorPayload>('transcription-error', (event) => {
           console.log('transcription-error event received:', event);
           console.error('Transcription error received:', event.payload);
 
@@ -299,27 +312,21 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           // too); a single chunk that fails to transcribe does not.
           if (event.payload.phase === 'active' && event.payload.actionable) {
             console.log('Calling onRecordingStop(false) due to transcription init failure');
-            onRecordingStop(false);
+            onRecordingStopRef.current(false);
           }
 
           // For actionable errors (like model loading failures), the main page will handle showing the model selector
           // For regular errors, they are handled by useModalState global listener which shows a toast
-        });
+        }));
 
         // Pause/Resume events are now handled by RecordingStateContext
         // No need for duplicate listeners here
 
         // Speech detected listener - for UX feedback when VAD detects speech
-        const speechDetectedUnsubscribe = await listen('speech-detected', (event) => {
+        track(await listen('speech-detected', (event) => {
           console.log('speech-detected event received:', event);
           setSpeechDetected(true);
-        });
-
-        unsubscribes = [
-          transcriptErrorUnsubscribe,
-          transcriptionErrorUnsubscribe,
-          speechDetectedUnsubscribe
-        ];
+        }));
         console.log('Recording event listeners set up successfully');
       } catch (error) {
         console.error('Failed to set up recording event listeners:', error);
@@ -330,13 +337,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
     return () => {
       console.log('Cleaning up recording event listeners');
-      unsubscribes.forEach(unsubscribe => {
-        if (unsubscribe && typeof unsubscribe === 'function') {
-          unsubscribe();
-        }
-      });
+      cancelled = true;
+      unsubscribes.forEach(unsubscribe => unsubscribe());
     };
-  }, [onRecordingStop, onTranscriptionError]);
+  }, []);
 
   return (
     <TooltipProvider>
