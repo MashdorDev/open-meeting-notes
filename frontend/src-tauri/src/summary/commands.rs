@@ -349,6 +349,17 @@ fn redact_flagged_reasoning(mut result: serde_json::Value) -> serde_json::Value 
     result
 }
 
+/// The status to show for a stored summary. A pending row that this process is
+/// not generating was synced from another device or left by a closed app: it
+/// shows as cancelled, which keeps the previous summary on screen.
+fn shown_status(stored: &str, started_at: Option<DateTime<Utc>>, running: Option<DateTime<Utc>>) -> String {
+    let status = stored.to_lowercase();
+    if status == "pending" && (running.is_none() || running != started_at) {
+        return "cancelled".to_string();
+    }
+    status
+}
+
 /// Gets summary status and data (Native SQLx implementation)
 ///
 /// Returns summary status (pending/processing/completed/failed) and parsed result data
@@ -364,10 +375,13 @@ pub async fn api_get_summary<R: Runtime>(
         meeting_id
     );
     let pool = state.db_manager.pool();
+    // Read before the row: a generation that ends in between has then
+    // already written its final status.
+    let running = SummaryService::running_since(&meeting_id);
 
     match SummaryProcessesRepository::get_summary_data(pool, &meeting_id).await {
         Ok(Some(process)) => {
-            let mut status = process.status.to_lowercase();
+            let mut status = shown_status(&process.status, process.start_time, running);
             let mut error = process.error;
 
             // Parse result data if it exists (regardless of status) so restored
@@ -606,6 +620,29 @@ pub async fn api_cancel_summary<R: Runtime>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn only_a_generation_running_here_shows_as_pending() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let id = format!("test-{}", uuid::Uuid::new_v4());
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, 'Standup', ?1, ?1)")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let started_at = Utc::now();
+        SummaryProcessesRepository::create_or_reset_process(&pool, &id, started_at).await.unwrap();
+        let row = SummaryProcessesRepository::get_summary_data(&pool, &id).await.unwrap().unwrap();
+        let shown = || shown_status(&row.status, row.start_time, SummaryService::running_since(&id));
+
+        assert_eq!(shown(), "cancelled");
+        SummaryService::register_cancellation_token(&id, started_at);
+        assert_eq!(shown(), "pending");
+        SummaryService::register_cancellation_token(&id, started_at + chrono::Duration::seconds(1));
+        assert_eq!(shown(), "cancelled");
+        assert_eq!(shown_status("COMPLETED", None, None), "completed");
+    }
 
     #[test]
     fn redacts_only_flagged_historical_reasoning() {
