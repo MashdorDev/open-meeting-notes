@@ -6,8 +6,10 @@ use anyhow::{anyhow, Result};
 use log::{debug, error, info, warn};
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
@@ -21,6 +23,11 @@ use super::ffmpeg::find_ffmpeg_path;
 
 /// Extensions requiring ffmpeg pre-conversion (Symphonia lacks these demuxers/codecs)
 const FFMPEG_ONLY_EXTENSIONS: &[&str] = &["mkv", "webm", "wma"];
+
+const WHISPER_SAMPLE_RATE: u32 = 16000;
+
+/// Mono samples above which audio is resampled in chunks (5 min at 48 kHz).
+const LARGE_FILE_THRESHOLD: usize = 14_400_000;
 
 /// Progress callback for long-running operations
 /// Returns current progress (0-100) and a message
@@ -70,15 +77,12 @@ impl DecodedAudio {
         let mono_samples = normalize_audio_samples(mono_samples);
 
         // Step 2: Resample to 16kHz if needed
-        const WHISPER_SAMPLE_RATE: u32 = 16000;
         if self.sample_rate != WHISPER_SAMPLE_RATE {
             // Large files are processed in chunks through the sinc resampler
             // to keep memory bounded while preserving audio quality.
             // Linear interpolation (fast_resample) was removed because it lacks
             // an anti-aliasing filter, causing aliasing artifacts that make VAD
             // miss ~99% of speech in long recordings.
-            const LARGE_FILE_THRESHOLD: usize = 14_400_000;
-
             let mut resampled = if mono_samples.len() > LARGE_FILE_THRESHOLD {
                 info!(
                     "Chunked sinc resampling {} samples from {}Hz to {}Hz (large file mode)",
@@ -135,10 +139,7 @@ fn chunked_resample_with_progress(
         return input.to_vec();
     }
 
-    // 60 seconds of audio at the source sample rate per chunk
-    let chunk_samples = from_rate as usize * 60;
-    // 100ms overlap in the input domain to cross-fade between chunks
-    let overlap_input = from_rate as usize / 10;
+    let (chunk_samples, overlap_input) = chunk_and_overlap(from_rate);
     let ratio = to_rate as f64 / from_rate as f64;
     let overlap_output = (overlap_input as f64 * ratio) as usize;
     let estimated_output = (input.len() as f64 * ratio) as usize + 1024;
@@ -173,25 +174,7 @@ fn chunked_resample_with_progress(
     for (chunk_idx, result) in resampled_chunks.into_iter().enumerate() {
         match result {
             Ok(resampled) => {
-                if chunk_idx == 0 {
-                    output.extend_from_slice(&resampled);
-                } else {
-                    // Cross-fade the overlap region with the tail of the previous output
-                    let fade_len = overlap_output.min(resampled.len()).min(output.len());
-                    if fade_len > 0 {
-                        let out_start = output.len() - fade_len;
-                        for i in 0..fade_len {
-                            let t = i as f32 / fade_len as f32;
-                            output[out_start + i] =
-                                output[out_start + i] * (1.0 - t) + resampled[i] * t;
-                        }
-                        if fade_len < resampled.len() {
-                            output.extend_from_slice(&resampled[fade_len..]);
-                        }
-                    } else {
-                        output.extend_from_slice(&resampled);
-                    }
-                }
+                append_cross_faded(&mut output, &resampled, overlap_output);
             }
             Err(e) => {
                 warn!(
@@ -227,6 +210,169 @@ fn chunked_resample_with_progress(
         output.len()
     );
     output
+}
+
+/// Input samples per resampling chunk (60 s), and how far each chunk runs
+/// into the next one for the cross-fade (100 ms).
+fn chunk_and_overlap(from_rate: u32) -> (usize, usize) {
+    (from_rate as usize * 60, from_rate as usize / 10)
+}
+
+/// Appends a resampled chunk, cross-fading its start with the end of `output`.
+fn append_cross_faded(output: &mut Vec<f32>, resampled: &[f32], overlap: usize) {
+    let fade_len = overlap.min(resampled.len()).min(output.len());
+    let out_start = output.len() - fade_len;
+    for i in 0..fade_len {
+        let t = i as f32 / fade_len as f32;
+        output[out_start + i] = output[out_start + i] * (1.0 - t) + resampled[i] * t;
+    }
+    output.extend_from_slice(&resampled[fade_len..]);
+}
+
+/// Chunks resampled at once while the decode goes on.
+const RESAMPLE_THREADS: usize = 4;
+
+/// Turns decoded packets into 16 kHz mono while they arrive, holding a few
+/// minutes of source audio instead of the whole file. It cuts the same
+/// chunks as [`DecodedAudio::to_whisper_format`], so the output is identical,
+/// except for float rounding when the audio peaks above 1.0: the peak is only
+/// known at the end, so that scaling happens after resampling.
+struct WhisperStream {
+    sample_rate: u32,
+    channels: usize,
+    /// Interleaved samples per chunk, and how far it runs into the next one.
+    chunk: usize,
+    overlap: usize,
+    /// Interleaved samples not yet resampled; `dropped` came before them.
+    pending: Vec<f32>,
+    dropped: usize,
+    peak: f32,
+    /// Chunks being resampled, oldest first.
+    running: VecDeque<JoinHandle<Result<Vec<f32>>>>,
+    output: Vec<f32>,
+}
+
+impl WhisperStream {
+    fn new(sample_rate: u32, channels: u16, expected_seconds: Option<f64>) -> Self {
+        let mut output = Vec::new();
+        // Reserved once, as in `decode_audio_file_with_progress`.
+        if let Some(seconds) = expected_seconds {
+            let _ = output.try_reserve(((seconds + 1.0) * WHISPER_SAMPLE_RATE as f64) as usize);
+        }
+        let channels = channels as usize;
+        let (chunk, overlap) = chunk_and_overlap(sample_rate);
+        // Audio already at 16 kHz is only copied: nothing to cross-fade.
+        let overlap = if sample_rate == WHISPER_SAMPLE_RATE { 0 } else { overlap };
+        Self {
+            sample_rate,
+            channels,
+            chunk: chunk * channels,
+            overlap: overlap * channels,
+            pending: Vec::new(),
+            dropped: 0,
+            peak: 0.0,
+            running: VecDeque::new(),
+            output,
+        }
+    }
+
+    /// Same rules as [`place_samples`]. Fails when a packet rewinds into audio
+    /// that was already resampled.
+    fn place(&mut self, at: Option<usize>, samples: &[f32]) -> Result<()> {
+        if self.dropped > 0 && at.is_some_and(|at| at < self.dropped + self.overlap) {
+            return Err(anyhow!("packet timestamp rewinds into resampled audio"));
+        }
+        // The last second waits: checkpoint joins rewind about 21 ms.
+        let second = self.sample_rate as usize * self.channels;
+        place_samples(&mut self.pending, at.map(|at| at - self.dropped), samples, second);
+
+        // Shorter files are resampled in one piece, in `finish`.
+        if self.dropped > 0 || self.pending.len() > LARGE_FILE_THRESHOLD * self.channels + second {
+            while self.pending.len() >= self.chunk + self.overlap + second {
+                self.resample_chunk()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts resampling the first chunk of `pending` and drops it from there.
+    fn resample_chunk(&mut self) -> Result<()> {
+        if self.running.len() == RESAMPLE_THREADS {
+            self.collect_chunk()?;
+        }
+        let end = (self.chunk + self.overlap).min(self.pending.len());
+        let mut mono = audio_to_mono(&self.pending[..end], self.channels as u16);
+        for s in &mut mono {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+            self.peak = self.peak.max(s.abs());
+        }
+        let used = self.chunk.min(end);
+        self.pending.drain(..used);
+        self.dropped += used;
+        let rate = self.sample_rate;
+        self.running.push_back(std::thread::spawn(move || resample(&mono, rate, WHISPER_SAMPLE_RATE)));
+        Ok(())
+    }
+
+    /// Waits for the oldest running chunk and appends it to the output.
+    fn collect_chunk(&mut self) -> Result<()> {
+        if let Some(chunk) = self.running.pop_front() {
+            let resampled = chunk.join().map_err(|_| anyhow!("resampling panicked"))??;
+            let overlap = (self.overlap / self.channels) as f64;
+            let fade = (overlap * (WHISPER_SAMPLE_RATE as f64 / self.sample_rate as f64)) as usize;
+            append_cross_faded(&mut self.output, &resampled, fade);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<f32>> {
+        if self.dropped == 0 {
+            return Ok(DecodedAudio {
+                duration_seconds: (self.pending.len() / self.channels) as f64 / self.sample_rate as f64,
+                samples: self.pending,
+                sample_rate: self.sample_rate,
+                channels: self.channels as u16,
+            }
+            .to_whisper_format());
+        }
+        while !self.pending.is_empty() {
+            self.resample_chunk()?;
+        }
+        while !self.running.is_empty() {
+            self.collect_chunk()?;
+        }
+        let scale = 1.0 / self.peak.max(1.0);
+        for s in &mut self.output {
+            *s = (*s * scale).clamp(-1.0, 1.0);
+        }
+        Ok(self.output)
+    }
+}
+
+/// Decodes a file straight to 16 kHz mono, with the output of
+/// `decode_audio_file(path)?.to_whisper_format()` but without holding the
+/// whole decode (900 MB for a 78-minute recording).
+pub fn decode_to_whisper_format(path: &Path) -> Result<Vec<f32>> {
+    let mut stream: Option<WhisperStream> = None;
+    let decoded = decode_packets(path, None, |packet| {
+        let stream = stream.get_or_insert_with(|| {
+            WhisperStream::new(packet.sample_rate, packet.channels, packet.expected_seconds)
+        });
+        stream.place(packet.at, packet.samples)?;
+        Ok(stream.dropped + stream.pending.len())
+    });
+    let streamed = decoded.and_then(|_| stream.take().map_or(Ok(Vec::new()), WhisperStream::finish));
+
+    match streamed {
+        Ok(samples) if !samples.is_empty() => return Ok(samples),
+        Ok(_) => {}
+        Err(e) => warn!("Streaming decode failed ({}), decoding the whole file", e),
+    }
+    // Also gives the error for a file with no audio.
+    drop(stream);
+    Ok(decode_audio_file(path)?.to_whisper_format())
 }
 
 /// Normalize audio samples to the valid range (-1.0 to 1.0)
@@ -400,6 +546,64 @@ pub fn decode_audio_file_with_progress(
     path: &Path,
     progress_callback: Option<ProgressCallback>,
 ) -> Result<DecodedAudio> {
+    let mut all_samples: Vec<f32> = Vec::new();
+    let (sample_rate, channels) = decode_packets(path, progress_callback, |packet| {
+        let per_second = packet.sample_rate as usize * packet.channels as usize;
+        // Reserved once, from the track's length at the decoder's rates:
+        // growing by doubling held up to 1.5 times the audio while it copied.
+        // A file can claim any length, so a failed reservation just grows.
+        if all_samples.capacity() == 0 {
+            if let Some(seconds) = packet.expected_seconds {
+                let wanted = (seconds * per_second as f64) as usize;
+                let _ = all_samples.try_reserve(wanted.saturating_add(per_second));
+            }
+        }
+        place_samples(&mut all_samples, packet.at, packet.samples, per_second);
+        Ok(all_samples.len())
+    })?;
+
+    if all_samples.is_empty() {
+        return Err(anyhow!("No audio samples decoded from file"));
+    }
+
+    let total_frames = all_samples.len() / channels as usize;
+    let duration_seconds = total_frames as f64 / sample_rate as f64;
+
+    info!(
+        "Decoded {} samples ({:.2}s) at {}Hz, {} channels",
+        all_samples.len(),
+        duration_seconds,
+        sample_rate,
+        channels
+    );
+
+    Ok(DecodedAudio {
+        samples: all_samples,
+        sample_rate,
+        channels,
+        duration_seconds,
+    })
+}
+
+/// One decoded packet, at the rate and channel count the decoder produced.
+struct DecodedPacket<'a> {
+    /// Position on the file's timeline, in interleaved samples.
+    at: Option<usize>,
+    /// Interleaved samples.
+    samples: &'a [f32],
+    sample_rate: u32,
+    channels: u16,
+    /// Track length the container claims.
+    expected_seconds: Option<f64>,
+}
+
+/// Decodes every packet of the first audio track into `place`, which returns
+/// how many samples it has so far. Returns the sample rate and channel count.
+fn decode_packets(
+    path: &Path,
+    progress_callback: Option<ProgressCallback>,
+    mut place: impl FnMut(DecodedPacket) -> Result<usize>,
+) -> Result<(u32, u16)> {
     info!("Decoding audio file: {}", path.display());
 
     // FFmpeg pre-conversion for unsupported formats (MKV, WebM, WMA).
@@ -480,7 +684,7 @@ pub fn decode_audio_file_with_progress(
         .map_err(|e| anyhow!("Failed to create decoder: {}", e))?;
 
     // Decode all packets
-    let mut all_samples: Vec<f32> = Vec::new();
+    let mut placed = 0usize;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     // Calculate expected samples for progress tracking
@@ -541,14 +745,6 @@ pub fn decode_audio_file_with_progress(
                         );
                         sample_rate = actual_rate;
                     }
-                    // Reserved once, from the track's length at the rates
-                    // corrected above: growing by doubling held up to 1.5
-                    // times the audio while it copied. A file can claim any
-                    // length, so a failed reservation just grows as before.
-                    if let Some(seconds) = expected_duration {
-                        let wanted = (seconds * sample_rate as f64 * channels as f64) as usize;
-                        let _ = all_samples.try_reserve(wanted.saturating_add(sample_rate as usize * channels as usize));
-                    }
                     sample_buf = Some(SampleBuffer::<f32>::new(duration, spec));
                 }
 
@@ -563,13 +759,18 @@ pub fn decode_audio_file_with_progress(
                             / tb.denom as u128;
                         usize::try_from(frame * channels as u128).ok()
                     });
-                    let per_second = sample_rate as usize * channels as usize;
-                    place_samples(&mut all_samples, at, buf.samples(), per_second);
+                    placed = place(DecodedPacket {
+                        at,
+                        samples: buf.samples(),
+                        sample_rate,
+                        channels,
+                        expected_seconds: expected_duration,
+                    })?;
                 }
 
                 // Emit progress updates (every 10%)
                 if let (Some(callback), Some(expected)) = (&progress_callback, expected_samples) {
-                    let current_progress = ((all_samples.len() as f64 / expected as f64) * 100.0) as u32;
+                    let current_progress = ((placed as f64 / expected as f64) * 100.0) as u32;
                     if current_progress >= last_progress + 10 && current_progress <= 100 {
                         last_progress = current_progress;
                         callback(current_progress, &format!("Decoding audio: {}%", current_progress));
@@ -588,27 +789,7 @@ pub fn decode_audio_file_with_progress(
         callback(100, "Decoding complete");
     }
 
-    if all_samples.is_empty() {
-        return Err(anyhow!("No audio samples decoded from file"));
-    }
-
-    let total_frames = all_samples.len() / channels as usize;
-    let duration_seconds = total_frames as f64 / sample_rate as f64;
-
-    info!(
-        "Decoded {} samples ({:.2}s) at {}Hz, {} channels",
-        all_samples.len(),
-        duration_seconds,
-        sample_rate,
-        channels
-    );
-
-    Ok(DecodedAudio {
-        samples: all_samples,
-        sample_rate,
-        channels,
-        duration_seconds,
-    })
+    Ok((sample_rate, channels))
 }
 
 /// Writes a decoded packet at its timestamp. Recordings are 30 s AAC
@@ -672,6 +853,83 @@ mod tests {
         place_samples(&mut all, Some(86_400_000), &[4.0; 10], RATE);
         place_samples(&mut all, None, &[5.0; 10], RATE);
         assert_eq!(all.len(), 140);
+    }
+
+    /// Feeds the same packets to the streaming and whole-buffer paths: a 21 ms
+    /// rewind every 30 s, a 0.7 s gap, one damaged and one missing timestamp.
+    fn stream_and_whole(rate: u32, channels: u16, seconds: usize, gain: f32) -> (Vec<f32>, Vec<f32>) {
+        let (hz, ch) = (rate as usize, channels as usize);
+        let mut stream = WhisperStream::new(rate, channels, None);
+        let mut samples: Vec<f32> = Vec::new();
+        let (mut noise, mut frame, mut join, mut gap) = (1u32, 0, 30 * hz, 95 * hz);
+        for n in 0.. {
+            if frame >= seconds * hz {
+                break;
+            }
+            if frame > join {
+                frame -= hz * 21 / 1000;
+                join += 30 * hz;
+            }
+            if frame > gap {
+                frame += hz * 7 / 10;
+                gap = usize::MAX;
+            }
+            let packet: Vec<f32> = (0..1024 * ch)
+                .map(|_| {
+                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    gain * ((noise >> 16) as f32 / 32_768.0 - 1.0)
+                })
+                .collect();
+            let at = match n {
+                500 => None,
+                900 => Some((frame + 86_400 * hz) * ch),
+                _ => Some(frame * ch),
+            };
+            place_samples(&mut samples, at, &packet, hz * ch);
+            stream.place(at, &packet).unwrap();
+            frame += 1024;
+        }
+        assert_eq!(stream.dropped > 0, samples.len() / ch > LARGE_FILE_THRESHOLD + hz);
+        assert!(stream.pending.len() / ch <= LARGE_FILE_THRESHOLD + hz);
+        let whole = DecodedAudio { samples, sample_rate: rate, channels, duration_seconds: 0.0 };
+        (stream.finish().unwrap(), whole.to_whisper_format())
+    }
+
+    #[test]
+    fn streaming_equals_the_whole_buffer_path() {
+        for (rate, channels, seconds) in [(48_000, 1, 340), (16_000, 1, 920), (48_000, 2, 3), (24_000, 1, 1)] {
+            let (stream, whole) = stream_and_whole(rate, channels, seconds, 0.9);
+            assert!(stream == whole, "{rate} Hz, {channels} channels, {seconds} s");
+        }
+    }
+
+    #[test]
+    fn streaming_audio_above_full_scale_differs_only_by_rounding() {
+        let (stream, whole) = stream_and_whole(44_100, 2, 340, 2.0);
+        assert_eq!(stream.len(), whole.len());
+        let max = stream.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(max < 1e-5, "max difference {max}");
+    }
+
+    #[test]
+    fn a_rewind_into_resampled_audio_is_refused() {
+        let mut stream = WhisperStream::new(16_000, 1, None);
+        let second = vec![0.1; 16_000];
+        for i in 0..910 {
+            stream.place(Some(i * 16_000), &second).unwrap();
+        }
+        let used = stream.dropped;
+        assert!(used > 0);
+        assert!(stream.place(Some(used - 1), &second).is_err());
+        assert!(stream.place(Some(used), &second).is_ok());
+    }
+
+    #[test]
+    fn decoding_a_file_to_whisper_format_equals_the_whole_buffer_path() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/he_aac_48k_5s.m4a");
+        let whole = decode_audio_file(&path).unwrap().to_whisper_format();
+        assert!(decode_to_whisper_format(&path).unwrap() == whole);
+        assert!(decode_to_whisper_format(Path::new("missing.mp4")).is_err());
     }
 
     #[test]
