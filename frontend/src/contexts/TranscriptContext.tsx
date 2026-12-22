@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect, useRef, useCallback, ReactNode, MutableRefObject } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo, ReactNode, MutableRefObject } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { Transcript, toTranscriptSpeaker } from '@/types';
@@ -491,7 +491,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     }
   }, [currentMeetingId]);
 
-  const value: TranscriptContextType = {
+  const value = useMemo<TranscriptContextType>(() => ({
     transcripts,
     transcriptsRef,
     copyTranscript,
@@ -503,7 +503,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     speakerGuesses,
     currentMeetingId,
     markMeetingAsSaved,
-  };
+  }), [transcripts, copyTranscript, flushBuffer, meetingTitle, clearTranscripts, speakerGuesses, currentMeetingId, markMeetingAsSaved]);
 
   return (
     <TranscriptContext.Provider value={value}>

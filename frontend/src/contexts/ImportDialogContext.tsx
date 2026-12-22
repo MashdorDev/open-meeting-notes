@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useContext, useCallback, ReactNode } from 'react';
+import { createContext, useContext, useCallback, useMemo, ReactNode } from 'react';
 import { useConfig } from './ConfigContext';
 import { toast } from 'sonner';
 
@@ -36,8 +36,10 @@ export function ImportDialogProvider({ children, onOpen }: ImportDialogProviderP
     onOpen(filePath);
   }, [onOpen, betaFeatures]);
 
+  const value = useMemo(() => ({ openImportDialog }), [openImportDialog]);
+
   return (
-    <ImportDialogContext.Provider value={{ openImportDialog }}>
+    <ImportDialogContext.Provider value={value}>
       {children}
     </ImportDialogContext.Provider>
   );
