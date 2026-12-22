@@ -30,6 +30,10 @@ pub struct PromptView {
 }
 
 impl Prompt {
+    fn asks_to_stop(&self, call: &str) -> bool {
+        matches!(self, Self::Ended { key } if key == call)
+    }
+
     fn view(&self) -> PromptView {
         let (title, detail, buttons) = match self {
             Self::Ended { .. } => ("The call ended. Stop recording?".into(), None, vec![("stop", "Stop"), ("dismiss", "Keep recording")]),
@@ -128,6 +132,12 @@ pub fn init<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
+/// The app is on the microphone again (another call, or it was only muted), so
+/// Stop would cut a live call.
+pub fn call_restarted<R: Runtime>(app: &AppHandle<R>, key: &str) {
+    clear_if(app, |p| p.asks_to_stop(key));
+}
+
 pub fn show_failure<R: Runtime>(app: &AppHandle<R>, title: &'static str, error: &str) {
     warn!("Call prompt: {}: {}", title, error);
     show(app, Prompt::Failed { title, detail: error.to_string() });
@@ -168,5 +178,18 @@ pub async fn call_hud_action<R: Runtime>(app: AppHandle<R>, action: String) {
             }
         }
         _ => clear_if(&app, |_| true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restarted_call_takes_back_only_its_own_stop_question() {
+        let ended = Prompt::Ended { key: "zoom".into() };
+        assert!(ended.asks_to_stop("zoom"));
+        assert!(!ended.asks_to_stop("teams"));
+        assert!(!Prompt::Failed { title: "x", detail: String::new() }.asks_to_stop("zoom"));
     }
 }

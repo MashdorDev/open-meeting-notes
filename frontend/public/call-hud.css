@@ -32,7 +32,6 @@ body {
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
-  cursor: default;
 }
 
 /* The margin leaves room for the shadow inside the transparent window. */
@@ -49,15 +48,13 @@ main {
 
 h1 {
   margin: 0;
-  font-size: inherit;
-  font-weight: 600;
+  font: 600 14px/20px system-ui, sans-serif;
 }
 
 p {
   margin: 4px 0 0;
   color: var(--muted);
-  font-size: 13px;
-  line-height: 18px;
+  font: 13px/18px system-ui, sans-serif;
   overflow-wrap: anywhere;
 }
 
@@ -78,9 +75,7 @@ button {
   border-radius: 6px;
   background: var(--button);
   color: var(--text);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 500;
+  font: 500 13px/20px system-ui, sans-serif;
 }
 
 button:hover {
@@ -96,6 +91,4 @@ button.main:hover {
   background: var(--main-hover);
 }
 
-button:disabled {
-  opacity: 0.6;
-}
+button:disabled { opacity: 0.6; }

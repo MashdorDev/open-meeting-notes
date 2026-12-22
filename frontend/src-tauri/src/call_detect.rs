@@ -442,6 +442,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
                     call_app.name,
                     if recording { " (already recording)" } else { "" }
                 );
+                crate::call_hud::call_restarted(&app, key);
                 if recording || ignored(key) || !onboarding_done(&app).await {
                     continue;
                 }
