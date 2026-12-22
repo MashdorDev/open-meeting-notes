@@ -1422,14 +1422,18 @@ pub async fn get_speaker_accuracy(
 /// not rejected, else the name the voice answered to in the transcript,
 /// unless he rejected that name.
 #[derive(Clone, Copy, PartialEq)]
-enum GuessUse {
+pub(crate) enum GuessUse {
     ForAccuracy,
     Shown,
 }
 
 async fn meeting_speaker_guesses(pool: &sqlx::SqlitePool, meeting_id: &str, use_: GuessUse) -> HashMap<String, String> {
     let Some(folder) = meeting_folder(pool, meeting_id).await else { return HashMap::new() };
-    match crate::diarization::voiceprints::read_voiceprints(&folder) {
+    folder_speaker_guesses(&folder, use_)
+}
+
+pub(crate) fn folder_speaker_guesses(folder: &std::path::Path, use_: GuessUse) -> HashMap<String, String> {
+    match crate::diarization::voiceprints::read_voiceprints(folder) {
         Ok(voices) => voices.into_iter().filter_map(|v| Some((v.label.clone(), shown_guess(v, use_)?))).collect(),
         Err(e) => {
             log_warn!("Speaker guesses not read: {}", e);
@@ -1469,24 +1473,34 @@ pub async fn get_meeting_speaker_guesses(
 }
 
 /// The guesses still waiting for Dor: offered, and the voice not named yet.
-pub(crate) async fn open_speaker_guesses(
+async fn open_speaker_guesses(
     pool: &sqlx::SqlitePool,
     meeting_id: &str,
 ) -> Result<HashMap<String, String>, sqlx::Error> {
     let mut guesses = meeting_speaker_guesses(pool, meeting_id, GuessUse::Shown).await;
-    // A voice already named (on any line, loaded or not) needs no guess.
-    let named: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT speaker_label FROM transcripts
-         WHERE meeting_id = ? AND speaker_label IS NOT NULL AND speaker_name IS NOT NULL
-           AND COALESCE(speaker_name_pinned, 0) = 0",
-    )
-    .bind(meeting_id)
-    .fetch_all(pool)
-    .await?;
-    for label in named {
+    for (_, label) in named_voices(pool, &[meeting_id]).await? {
         guesses.remove(&label);
     }
     Ok(guesses)
+}
+
+/// The (meeting id, label) of each voice already named in these meetings, on
+/// any line, loaded or not. Such a voice needs no guess.
+pub(crate) async fn named_voices(
+    pool: &sqlx::SqlitePool,
+    meeting_ids: &[&str],
+) -> Result<std::collections::HashSet<(String, String)>, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT meeting_id, speaker_label FROM transcripts
+         WHERE meeting_id IN (SELECT value FROM json_each(?))
+           AND speaker_label IS NOT NULL AND speaker_name IS NOT NULL
+           AND COALESCE(speaker_name_pinned, 0) = 0
+         GROUP BY meeting_id, speaker_label",
+    )
+    .bind(serde_json::json!(meeting_ids).to_string())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 async fn meeting_folder(pool: &sqlx::SqlitePool, meeting_id: &str) -> Option<std::path::PathBuf> {

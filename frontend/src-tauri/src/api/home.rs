@@ -2,12 +2,14 @@
 //! with a line of their summary and how many action items it has, the
 //! meetings that still need something from Dor, and this week's totals.
 
-use crate::api::api::{open_speaker_guesses, recent_meetings, RecentMeeting};
+use crate::api::api::{folder_speaker_guesses, named_voices, recent_meetings, GuessUse, RecentMeeting};
 use crate::database::models::DateTimeUtc;
 use crate::state::AppState;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
+use std::collections::HashMap;
+use std::path::Path;
 
 /// The latest meeting plus the recent ones under it.
 const HOME_MEETINGS: u32 = 4;
@@ -82,30 +84,56 @@ pub async fn api_get_home_overview(
         .map_err(|e| format!("Database error: {e}"))
 }
 
+/// One meeting as `home_overview` reads it.
+#[derive(sqlx::FromRow)]
+struct MeetingRow {
+    id: String,
+    title: String,
+    created_at: DateTimeUtc,
+    folder_path: Option<String>,
+    duration: Option<f64>,
+    status: Option<String>,
+    has_result: bool,
+    updated_at: Option<DateTimeUtc>,
+    /// The stored summary, read only for the recent meetings.
+    result: Option<String>,
+}
+
 async fn home_overview(pool: &SqlitePool, week_start: DateTime<Utc>, now: DateTime<Utc>) -> Result<HomeOverview, sqlx::Error> {
-    let mut meetings: Vec<HomeMeeting> = Vec::new();
-    for meeting in recent_meetings(pool, HOME_MEETINGS).await? {
-        let stored = stored_summary(pool, &meeting.id).await;
-        let markdown = stored.as_ref().and_then(summary_markdown);
-        meetings.push(HomeMeeting {
-            has_summary: stored.is_some(),
-            summary_line: markdown.as_deref().and_then(summary_line),
-            action_items: markdown.as_deref().and_then(action_item_count),
-            meeting,
-        });
-    }
+    let recent = recent_meetings(pool, HOME_MEETINGS).await?;
+    let recent_ids: Vec<&str> = recent.iter().map(|m| m.id.as_str()).collect();
 
     // Every meeting with its start, length and summary status, newest first.
-    let rows: Vec<(String, String, DateTimeUtc, Option<f64>, Option<String>, Option<bool>, Option<DateTimeUtc>)> = sqlx::query_as(
-        "SELECT m.id, m.title, m.created_at,
-                (SELECT MAX(t.audio_end_time) FROM transcripts t WHERE t.meeting_id = m.id),
-                LOWER(s.status), s.result IS NOT NULL, s.updated_at
+    // Only the recent ones carry the summary itself.
+    let mut rows: Vec<MeetingRow> = sqlx::query_as(
+        "SELECT m.id, m.title, m.created_at, m.folder_path,
+                (SELECT MAX(t.audio_end_time) FROM transcripts t WHERE t.meeting_id = m.id) AS duration,
+                LOWER(s.status) AS status, s.result IS NOT NULL AS has_result, s.updated_at,
+                CASE WHEN m.id IN (SELECT value FROM json_each(?)) THEN s.result END AS result
          FROM meetings m LEFT JOIN summary_processes s ON s.meeting_id = m.id
          WHERE m.id NOT IN (SELECT meeting_id FROM sync_trash)
          ORDER BY m.created_at DESC",
     )
+    .bind(serde_json::json!(recent_ids).to_string())
     .fetch_all(pool)
     .await?;
+
+    let mut results: HashMap<String, String> =
+        rows.iter_mut().filter_map(|r| Some((r.id.clone(), r.result.take()?))).collect();
+    let meetings: Vec<HomeMeeting> = recent
+        .into_iter()
+        .map(|meeting| {
+            // The stored summary, whatever the run's status, as the meeting page reads it.
+            let stored: Option<serde_json::Value> = results.remove(&meeting.id).and_then(|r| serde_json::from_str(&r).ok());
+            let markdown = stored.as_ref().and_then(summary_markdown);
+            HomeMeeting {
+                has_summary: stored.is_some(),
+                summary_line: markdown.as_deref().and_then(summary_line),
+                action_items: markdown.as_deref().and_then(action_item_count),
+                meeting,
+            }
+        })
+        .collect();
 
     let mut week_meetings = 0;
     let mut week_seconds = 0.0;
@@ -113,7 +141,11 @@ async fn home_overview(pool: &SqlitePool, week_start: DateTime<Utc>, now: DateTi
     let attention_since = now - chrono::Duration::days(ATTENTION_DAYS);
     // The latest meeting's card already says it has no summary.
     let latest_id = meetings.first().map(|m| m.meeting.id.clone());
-    for (id, title, created_at, duration, status, has_result, updated_at) in rows {
+    let attention_ids: Vec<&str> =
+        rows.iter().filter(|r| r.created_at.0 >= attention_since).map(|r| r.id.as_str()).collect();
+    // Unknown when the lookup fails: then no names are asked for.
+    let named = named_voices(pool, &attention_ids).await.ok();
+    for MeetingRow { id, title, created_at, folder_path, duration, status, has_result, updated_at, .. } in rows {
         if created_at.0 >= week_start {
             week_meetings += 1;
             week_seconds += duration.unwrap_or(0.0);
@@ -123,14 +155,20 @@ async fn home_overview(pool: &SqlitePool, week_start: DateTime<Utc>, now: DateTi
         }
         // One row per meeting. Names first: confirming them also gives the
         // summary the right names.
-        let open = open_speaker_guesses(pool, &id).await.map(|g| g.len()).unwrap_or(0);
+        let open = match (&named, &folder_path) {
+            (Some(named), Some(folder)) => folder_speaker_guesses(Path::new(folder), GuessUse::Shown)
+                .into_keys()
+                .filter(|label| !named.contains(&(id.clone(), label.clone())))
+                .count(),
+            _ => 0,
+        };
         if open > 0 {
             attention.push(Attention { meeting_id: id, title, kind: AttentionKind::Names, count: open });
             continue;
         }
         let worth_summarizing = duration.is_some_and(|d| d >= MIN_SUMMARY_SECONDS);
         let stale = updated_at.is_none_or(|t| now - t.0 > chrono::Duration::minutes(STALE_RUN_MINUTES));
-        let kind = match (status.as_deref(), has_result.unwrap_or(false)) {
+        let kind = match (status.as_deref(), has_result) {
             // A stored summary counts, whatever happened to a later run.
             (_, true) => None,
             (Some("failed"), false) => Some(AttentionKind::SummaryFailed),
@@ -147,18 +185,6 @@ async fn home_overview(pool: &SqlitePool, week_start: DateTime<Utc>, now: DateTi
         }
     }
     Ok(HomeOverview { meetings, attention, week_meetings, week_seconds })
-}
-
-/// The stored summary, whatever the run's status, as the meeting page reads it.
-async fn stored_summary(pool: &SqlitePool, meeting_id: &str) -> Option<serde_json::Value> {
-    let result: Option<String> = sqlx::query_scalar("SELECT result FROM summary_processes WHERE meeting_id = ?")
-        .bind(meeting_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .flatten();
-    serde_json::from_str(&result?).ok()
 }
 
 /// The summary as markdown to read the line and tasks from: the English copy
@@ -319,5 +345,50 @@ mod tests {
         assert_eq!(overview.meetings[1].action_items, None);
         let kinds: Vec<_> = overview.attention.iter().map(|a| (a.meeting_id.as_str(), &a.kind)).collect();
         assert_eq!(kinds, [("b", &AttentionKind::NoSummary), ("c", &AttentionKind::SummaryFailed)]);
+    }
+
+    #[tokio::test]
+    async fn each_meeting_gets_its_own_summary_and_open_guesses() {
+        use crate::diarization::voiceprints::{write_voiceprints, Voiceprint};
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, folder_path TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE transcripts (id INTEGER PRIMARY KEY, meeting_id TEXT, audio_start_time REAL, audio_end_time REAL, speaker_name TEXT, speaker_label TEXT, speaker_name_pinned INTEGER)").execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE summary_processes (meeting_id TEXT PRIMARY KEY, status TEXT, result TEXT, updated_at TEXT)").execute(&pool).await.unwrap();
+        crate::sync::ensure_tables(&pool).await.unwrap();
+
+        let voice = |label: &str| Voiceprint {
+            label: label.into(), segments: 5, embedding: vec![1.0], name: Some("Dan".into()), dismissed: false,
+            heard_name: None, heard_dismissed: None, caption_name: None, caption_dismissed: None, lines: 5,
+        };
+        // Newest first: "a" two open guesses; "b" both voices named; "c" one
+        // named, one only on a pinned line, so one open; "d" no folder.
+        let mut folders = Vec::new();
+        for (id, at) in [("a", "2026-11-26T09:00:00Z"), ("b", "2026-11-25T09:00:00Z"), ("c", "2026-11-24T09:00:00Z"), ("d", "2026-11-23T09:00:00Z")] {
+            let folder = tempfile::tempdir().unwrap();
+            write_voiceprints(folder.path(), &[voice("Speaker 1"), voice("Speaker 2")]).unwrap();
+            let path = (id != "d").then(|| folder.path().to_string_lossy().to_string());
+            sqlx::query("INSERT INTO meetings VALUES (?, ?, ?, ?)").bind(id).bind(id).bind(at).bind(path).execute(&pool).await.unwrap();
+            folders.push(folder);
+        }
+        for (meeting, label, name, pinned) in [
+            ("a", "Speaker 1", None, 0), ("a", "Speaker 2", None, 0),
+            ("b", "Speaker 1", Some("Dana"), 0), ("b", "Speaker 2", Some("Tom"), 0),
+            ("c", "Speaker 1", Some("Dana"), 0), ("c", "Speaker 2", Some("Tom"), 1),
+            ("d", "Speaker 1", None, 0),
+        ] {
+            sqlx::query("INSERT INTO transcripts (meeting_id, audio_start_time, audio_end_time, speaker_label, speaker_name, speaker_name_pinned) VALUES (?, 0, 600, ?, ?, ?)")
+                .bind(meeting).bind(label).bind(name).bind(pinned).execute(&pool).await.unwrap();
+        }
+        let summary = |text: &str| serde_json::json!({ "markdown": format!("**Summary**\n{text}") }).to_string();
+        sqlx::query("INSERT INTO summary_processes VALUES ('b', 'completed', ?, '2026-11-25T10:00:00Z'), ('c', 'completed', ?, '2026-11-24T10:00:00Z')")
+            .bind(summary("About b.")).bind(summary("About c.")).execute(&pool).await.unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-11-26T12:00:00Z").unwrap().with_timezone(&Utc);
+        let overview = home_overview(&pool, now, now).await.unwrap();
+
+        let summaries: Vec<_> = overview.meetings.iter().map(|m| (m.meeting.id.as_str(), m.has_summary, m.summary_line.as_deref())).collect();
+        assert_eq!(summaries, [("a", false, None), ("b", true, Some("About b.")), ("c", true, Some("About c.")), ("d", false, None)]);
+        let attention: Vec<_> = overview.attention.iter().map(|a| (a.meeting_id.as_str(), &a.kind, a.count)).collect();
+        assert_eq!(attention, [("a", &AttentionKind::Names, 2), ("c", &AttentionKind::Names, 1), ("d", &AttentionKind::NoSummary, 0)]);
     }
 }
