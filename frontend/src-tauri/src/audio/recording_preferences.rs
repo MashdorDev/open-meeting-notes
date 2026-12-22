@@ -1,7 +1,7 @@
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use tauri::{AppHandle, Runtime};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Emitter, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use anyhow::Result;
@@ -13,6 +13,7 @@ use crate::audio::capture::AudioCaptureBackend;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecordingPreferences {
+    #[serde(default = "get_default_recordings_folder", deserialize_with = "folder_or_default")]
     pub save_folder: PathBuf,
     pub auto_save: bool,
     pub file_format: String,
@@ -47,6 +48,11 @@ impl Default for RecordingPreferences {
             system_audio_backend: Some("coreaudio".to_string()),
         }
     }
+}
+
+fn folder_or_default<'de, D: serde::Deserializer<'de>>(value: D) -> Result<PathBuf, D::Error> {
+    let folder = Option::<PathBuf>::deserialize(value)?.unwrap_or_default();
+    Ok(if folder.as_os_str().is_empty() { get_default_recordings_folder() } else { folder })
 }
 
 // Legacy selections appended a role suffix; current IDs must remain literal.
@@ -275,6 +281,52 @@ pub fn ensure_recordings_directory(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Makes the folder if it is missing, then does what a recording does in it:
+/// makes a subfolder with a file. Both are removed again.
+fn check_writable(folder: &Path) -> Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let meeting = tempfile::tempdir_in(folder)?;
+    std::fs::write(meeting.path().join("metadata.json"), "{}")?;
+    meeting.close()?;
+    Ok(())
+}
+
+/// The folder new meetings are saved in: the one set in preferences, or the
+/// default when that one cannot be written to (a drive unplugged). The user is
+/// told about the switch, because the meeting is not where they expect it.
+pub async fn recordings_folder<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
+    let default = get_default_recordings_folder();
+    let chosen = match load_recording_preferences(app).await {
+        Ok(prefs) => prefs.save_folder,
+        Err(e) => {
+            warn!("Using the default recordings folder: {}", e);
+            return default;
+        }
+    };
+    if usable(&chosen, &default).await {
+        return chosen;
+    }
+    let _ = app.emit("recordings-folder-fallback", serde_json::json!({ "chosen": chosen, "used": default }));
+    default
+}
+
+async fn usable(chosen: &Path, default: &Path) -> bool {
+    if chosen == default {
+        return true;
+    }
+    let folder = chosen.to_path_buf();
+    // A network share that is gone can block for a minute; a recording cannot wait for it.
+    let check = tokio::task::spawn_blocking(move || check_writable(&folder));
+    let error = match tokio::time::timeout(std::time::Duration::from_secs(5), check).await {
+        Ok(Ok(Ok(()))) => return true,
+        Ok(Ok(Err(e))) => e.to_string(),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "no answer in 5 seconds".to_string(),
+    };
+    warn!("Cannot save to the chosen recordings folder: {}", error);
+    false
+}
+
 /// Generate a unique filename for a recording
 pub fn generate_recording_filename(format: &str) -> String {
     let now = chrono::Utc::now();
@@ -402,8 +454,10 @@ pub async fn save_recording_preferences<R: Runtime>(
         }
     }
 
-    // Ensure the directory exists
-    ensure_recordings_directory(&preferences.save_folder)?;
+    // The preferences are saved by now, so an unplugged drive is not a failure.
+    if let Err(e) = ensure_recordings_directory(&preferences.save_folder) {
+        warn!("Could not create the recordings folder: {}", e);
+    }
 
     Ok(())
 }
@@ -436,15 +490,13 @@ pub async fn get_default_recordings_folder_path() -> Result<String, String> {
 
 #[tauri::command]
 pub async fn open_recordings_folder<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    let preferences = load_recording_preferences(&app)
-        .await
-        .map_err(|e| format!("Failed to load preferences: {}", e))?;
+    let folder = recordings_folder(&app).await;
 
     // Ensure directory exists before trying to open it
-    ensure_recordings_directory(&preferences.save_folder)
+    ensure_recordings_directory(&folder)
         .map_err(|e| format!("Failed to create directory: {}", e))?;
 
-    let folder_path = preferences.save_folder.to_string_lossy().to_string();
+    let folder_path = folder.to_string_lossy().to_string();
 
     #[cfg(target_os = "windows")]
     {
@@ -474,15 +526,22 @@ pub async fn open_recordings_folder<R: Runtime>(app: AppHandle<R>) -> Result<(),
     Ok(())
 }
 
+/// Asks for a folder and checks that it can be written to. Does not save it.
 #[tauri::command]
 pub async fn select_recording_folder<R: Runtime>(
-    _app: AppHandle<R>,
+    app: AppHandle<R>,
 ) -> Result<Option<String>, String> {
-    // Use Tauri's dialog to select folder
-    // For now, return None - this would need to be implemented with tauri-plugin-dialog
-    // when it's available in the Cargo.toml
-    warn!("Folder selection not yet implemented - using dialog plugin");
-    Ok(None)
+    use tauri_plugin_dialog::DialogExt;
+    tokio::task::spawn_blocking(move || {
+        let Some(picked) = app.dialog().file().blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let folder = picked.into_path().map_err(|e| e.to_string())?;
+        check_writable(&folder).map_err(|e| format!("Cannot save to {}: {}", folder.display(), e))?;
+        Ok(Some(folder.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("Folder dialog task failed: {}", e))?
 }
 
 // Backend selection commands
@@ -940,5 +999,40 @@ mod device_preference_tests {
         normalize_device_preferences(&mut prefs, &[AudioDevice::new("BlackHole".into(), DeviceType::Output)]);
         assert_eq!(prefs.preferred_system_device.as_deref(), Some("BlackHole"));
         assert_eq!(prefs.device_selection_version[1], 1);
+    }
+}
+
+#[cfg(test)]
+mod save_folder_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_or_empty_save_folder_is_the_default() {
+        let load = |folder: &str| -> RecordingPreferences {
+            serde_json::from_str(&format!(r#"{{{folder} "auto_save": false, "file_format": "mp4"}}"#)).unwrap()
+        };
+        for folder in ["", r#""save_folder": "","#, r#""save_folder": null,"#] {
+            let prefs = load(folder);
+            assert_eq!(prefs.save_folder, get_default_recordings_folder());
+            assert!(!prefs.auto_save, "the other preferences are kept");
+        }
+        assert_eq!(load(r#""save_folder": "D:/calls","#).save_folder, PathBuf::from("D:/calls"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_folder_is_made_and_left_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("new").join("recordings");
+        assert!(usable(&chosen, dir.path()).await);
+        assert_eq!(std::fs::read_dir(&chosen).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_made_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!usable(&file.join("recordings"), dir.path()).await);
+        assert!(!usable(&file, dir.path()).await);
     }
 }

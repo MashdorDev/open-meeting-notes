@@ -548,6 +548,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         )
     });
     manager.set_meeting_name(Some(effective_meeting_name));
+    manager.set_save_folder(super::recording_preferences::recordings_folder(&app).await);
 
     #[cfg(target_os = "linux")]
     {
@@ -766,6 +767,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         )
     });
     manager.set_meeting_name(Some(effective_meeting_name));
+    manager.set_save_folder(super::recording_preferences::recordings_folder(&app).await);
 
     #[cfg(target_os = "linux")]
     {

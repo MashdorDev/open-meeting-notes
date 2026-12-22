@@ -421,6 +421,10 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const loadPreferences = useCallback(async () => {
     // If already loaded, don't reload
     if (preferencesLoadedRef.current) {
+      // Except the recordings folder, which can change on the Recordings tab
+      invoke<{ save_folder: string }>('get_recording_preferences')
+        .then(({ save_folder }) => setStorageLocations(prev => prev && { ...prev, recordings: save_folder }))
+        .catch(error => console.error('[ConfigContext] Failed to refresh the recordings folder:', error));
       return;
     }
 
@@ -444,16 +448,16 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       }
 
       // Load storage locations
-      const [dbDir, modelsDir, recordingsDir] = await Promise.all([
+      const [dbDir, modelsDir, recordingPreferences] = await Promise.all([
         invoke<string>('get_database_directory'),
         invoke<string>('whisper_get_models_directory'),
-        invoke<string>('get_default_recordings_folder_path')
+        invoke<{ save_folder: string }>('get_recording_preferences')
       ]);
 
       setStorageLocations({
         database: dbDir,
         models: modelsDir,
-        recordings: recordingsDir
+        recordings: recordingPreferences.save_folder
       });
 
       // Mark as loaded
