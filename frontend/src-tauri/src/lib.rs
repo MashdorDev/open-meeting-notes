@@ -997,6 +997,7 @@ pub fn run() {
             audio::import::cancel_import_command,
             audio::import::is_import_in_progress_command,
             spark_import::list_spark_meetings,
+            spark_import::import_spark_meeting,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

@@ -646,8 +646,11 @@ async fn run_import<R: Runtime>(
         .try_state::<AppState>()
         .ok_or_else(|| anyhow!("App state not available"))?;
 
-    let meeting_id = create_meeting_with_transcripts(
+    let meeting_id = format!("meeting-{}", Uuid::new_v4());
+    create_meeting_with_transcripts(
         app_state.db_manager.pool(),
+        &meeting_id,
+        chrono::Utc::now(),
         &title,
         &segments,
         meeting_folder.to_string_lossy().to_string(),
@@ -719,13 +722,14 @@ fn emit_progress<R: Runtime>(app: &AppHandle<R>, stage: &str, progress: u32, mes
 
 
 /// Create a new meeting with transcripts in the database
-async fn create_meeting_with_transcripts(
+pub(crate) async fn create_meeting_with_transcripts(
     pool: &sqlx::SqlitePool,
+    meeting_id: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
     title: &str,
     segments: &[TranscriptSegment],
     folder_path: String,
-) -> Result<String> {
-    let meeting_id = format!("meeting-{}", Uuid::new_v4());
+) -> Result<()> {
     let now = chrono::Utc::now();
 
     // Start transaction
@@ -739,9 +743,9 @@ async fn create_meeting_with_transcripts(
         "INSERT INTO meetings (id, title, created_at, updated_at, folder_path)
          VALUES (?, ?, ?, ?, ?)",
     )
-    .bind(&meeting_id)
+    .bind(meeting_id)
     .bind(title)
-    .bind(now)
+    .bind(created_at)
     .bind(now)
     .bind(&folder_path)
     .execute(&mut *tx)
@@ -755,7 +759,7 @@ async fn create_meeting_with_transcripts(
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&segment.id)
-        .bind(&meeting_id)
+        .bind(meeting_id)
         .bind(&segment.text)
         .bind(&segment.timestamp)
         .bind(segment.audio_start_time)
@@ -777,7 +781,7 @@ async fn create_meeting_with_transcripts(
         segments.len()
     );
 
-    Ok(meeting_id)
+    Ok(())
 }
 
 /// Get or initialize the Whisper engine
