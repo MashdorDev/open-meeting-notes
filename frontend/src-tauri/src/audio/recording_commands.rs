@@ -951,6 +951,15 @@ async fn stop_recording_for_session<R: Runtime>(
     // Now, not after the transcript drains: whatever is said in the call
     // after Stop is not part of this meeting.
     let captions = crate::meeting_captions::stop().await;
+    // Written before the stop result is checked, so a meeting recovered after
+    // a failed stop still has them.
+    let captions_folder = manager_for_cleanup.as_ref().and_then(|m| m.get_meeting_folder());
+    if let (Some(folder), false) = (&captions_folder, captions.is_empty()) {
+        match crate::meeting_captions::write_captions(folder, &captions) {
+            Ok(()) => info!("Saved {} caption pieces with the meeting", captions.len()),
+            Err(e) => warn!("Failed to save meeting captions: {}", e),
+        }
+    }
 
     match stop_result {
         Ok(_) => {
@@ -1289,12 +1298,6 @@ async fn stop_recording_for_session<R: Runtime>(
             }
         }
 
-        if let (Some(folder), false) = (&meeting_folder, captions.is_empty()) {
-            match crate::meeting_captions::write_captions(folder, &captions) {
-                Ok(()) => info!("Saved {} caption pieces with the meeting", captions.len()),
-                Err(e) => warn!("Failed to save meeting captions: {}", e),
-            }
-        }
         if let (Some(folder), false) = (&meeting_folder, own_voice.is_empty()) {
             match crate::diarization::voiceprints::write_own_voice(folder, &own_voice) {
                 Ok(()) => info!("Moved {} call-side voices that were the user to the mic side", own_voice.len()),
