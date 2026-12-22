@@ -21,6 +21,10 @@ use super::models;
 // Sidecar State Management
 // ============================================================================
 
+/// Set once the app starts to exit. A summary that loses its helper retries,
+/// and a helper started that late would outlive the app.
+static APP_EXITING: AtomicBool = AtomicBool::new(false);
+
 /// Sidecar process manager with keep-alive and health monitoring
 pub struct SidecarManager {
     /// Child process handle
@@ -282,8 +286,23 @@ impl SidecarManager {
         self.spawn(model_path).await
     }
 
+    /// Refuse every later spawn. Call before `shutdown_for_exit`.
+    pub fn refuse_new_sidecars() {
+        APP_EXITING.store(true, Ordering::SeqCst);
+    }
+
+    /// Shut down for app exit, waiting first for a sidecar that is still starting
+    pub async fn shutdown_for_exit(&self) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.shutdown().await
+    }
+
     /// Spawn the sidecar process
     async fn spawn(&self, model_path: PathBuf) -> Result<()> {
+        if APP_EXITING.load(Ordering::SeqCst) {
+            return Err(anyhow!("The app is closing"));
+        }
+
         // Shutdown existing process if running
         self.shutdown().await?;
 
