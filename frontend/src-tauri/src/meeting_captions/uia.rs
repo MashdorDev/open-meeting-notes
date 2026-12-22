@@ -1,10 +1,15 @@
 //! Reads Meet's caption region from the browser through Windows UI Automation.
 
-use super::{capture, parse_caption_texts, CaptionPiece, Read};
+use super::{capture, parse_caption_texts, Read, Shared};
 use std::sync::atomic::{AtomicBool, Ordering};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, GA_ROOTOWNER,
+};
 
 /// Top-level windows of Firefox and of Chromium browsers (Chrome, Edge).
 const BROWSER_CLASSES: [&str; 2] = ["MozillaWindowClass", "Chrome_WidgetWin_1"];
@@ -15,15 +20,16 @@ const BROWSER_PROGRAMS: [&str; 7] = ["chrome.exe", "msedge.exe", "brave.exe", "f
 /// recognised by the shape of what the region holds.
 const CAPTIONS_LABEL: &str = "Captions";
 
-/// Reads captions until `stop` is set; runs on its own thread.
-pub fn run(stop: &AtomicBool) -> Vec<CaptionPiece> {
+/// Reads captions until told to stop; runs on its own thread.
+pub(super) fn run(shared: &Shared) {
+    let stop = &shared.stop;
     // SAFETY: COM is set up and torn down on this thread, which owns
     // every UI Automation object it creates.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let pieces = match CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
+        match CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
             Ok(automation) => capture(
-                stop,
+                shared,
                 || find_meet_captions(&automation, stop, false).ok().flatten(),
                 |region| match caption_texts(&automation, region) {
                     Ok(texts) => Read::Texts(texts),
@@ -33,34 +39,37 @@ pub fn run(stop: &AtomicBool) -> Vec<CaptionPiece> {
                     Err(_) => Read::Partial,
                 },
             ),
-            Err(e) => {
-                log::warn!("Meeting captions off: UI Automation unavailable: {}", e);
-                Vec::new()
-            }
-        };
+            Err(e) => log::warn!("Meeting captions off: UI Automation unavailable: {}", e),
+        }
         CoUninitialize();
-        pieces
     }
+}
+
+/// The browser windows on the desktop, front to back. Listed through Win32,
+/// which answers without asking the windows: one hung program made the same
+/// list from UI Automation take over 30 s. A browser that is itself hung is
+/// left for the next search.
+unsafe fn browser_windows() -> Vec<HWND> {
+    unsafe extern "system" fn add(window: HWND, windows: LPARAM) -> BOOL {
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(window, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..len]);
+        if IsWindowVisible(window).as_bool() && BROWSER_CLASSES.contains(&class.as_str()) && is_browser(window) && !IsHungAppWindow(window).as_bool() {
+            // SAFETY: `windows` is the Vec below, alive for the whole call.
+            (*(windows.0 as *mut Vec<HWND>)).push(window);
+        }
+        true.into()
+    }
+    let mut windows: Vec<HWND> = Vec::new();
+    let _ = EnumWindows(Some(add), LPARAM(&mut windows as *mut _ as isize));
+    windows
 }
 
 /// Whether the window belongs to one of the browsers in `BROWSER_PROGRAMS`.
-unsafe fn is_browser(window: &IUIAutomationElement) -> bool {
-    let Ok(pid) = window.CurrentProcessId() else { return false };
-    crate::windows_process::exe_name(pid as u32).is_some_and(|exe| BROWSER_PROGRAMS.contains(&exe.as_str()))
-}
-
-/// The top-level window that holds keyboard focus, if any.
-unsafe fn focused_window(automation: &IUIAutomation) -> Option<IUIAutomationElement> {
-    let root = automation.GetRootElement().ok()?;
-    let walker = automation.RawViewWalker().ok()?;
-    let mut element = automation.GetFocusedElement().ok()?;
-    loop {
-        let parent = walker.GetParentElement(&element).ok()?;
-        if automation.CompareElements(&parent, &root).ok()?.as_bool() {
-            return Some(element);
-        }
-        element = parent;
-    }
+unsafe fn is_browser(window: HWND) -> bool {
+    let mut pid = 0;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    crate::windows_process::exe_name(pid).is_some_and(|exe| BROWSER_PROGRAMS.contains(&exe.as_str()))
 }
 
 /// The caption region of a Meet tab, when captions are on. With several
@@ -68,25 +77,18 @@ unsafe fn focused_window(automation: &IUIAutomation) -> Option<IUIAutomationElem
 /// the first, and the log says which. Gives up as soon as `stop` is set.
 unsafe fn find_meet_captions(automation: &IUIAutomation, stop: &AtomicBool, trace: bool) -> windows::core::Result<Option<IUIAutomationElement>> {
     let documents = automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))?;
-    let windows = automation.GetRootElement()?.FindAll(TreeScope_Children, &automation.CreateTrueCondition()?)?;
-    let focused = focused_window(automation);
+    let focused = GetAncestor(GetForegroundWindow(), GA_ROOTOWNER);
     let mut found: Vec<(u8, String, IUIAutomationElement)> = Vec::new();
-    for i in 0..windows.Length()? {
+    for handle in browser_windows() {
         if stop.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        let window = windows.GetElement(i)?;
-        let class = window.CurrentClassName()?.to_string();
-        if !BROWSER_CLASSES.contains(&class.as_str()) || !is_browser(&window) {
-            continue;
-        }
-        let in_focus = match &focused {
-            Some(f) => automation.CompareElements(f, &window)?.as_bool(),
-            None => false,
-        };
+        // Closed since it was listed.
+        let Ok(window) = automation.ElementFromHandle(handle) else { continue };
+        let in_focus = handle == focused;
         let docs = window.FindAll(TreeScope_Descendants, &documents)?;
         if trace {
-            println!("window [{}] {:?} focused: {} documents: {}", class, window.CurrentName()?.to_string(), in_focus, docs.Length()?);
+            println!("window {:?} focused: {} documents: {}", window.CurrentName()?.to_string(), in_focus, docs.Length()?);
         }
         for j in 0..docs.Length()? {
             if stop.load(Ordering::SeqCst) {
@@ -210,7 +212,9 @@ mod live {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let started = std::time::Instant::now();
             let found = find_meet_captions(&automation, &AtomicBool::new(false), true);
+            println!("search took {:?}", started.elapsed());
             println!("found: {:?}", found.as_ref().map(|f| f.is_some()));
             if let Ok(Some(region)) = found {
                 println!("texts: {:?}", caption_texts(&automation, &region));

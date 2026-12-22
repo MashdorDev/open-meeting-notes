@@ -1,7 +1,7 @@
 //! Reads Meet's caption region from the browser through the macOS
 //! Accessibility API (AXUIElement).
 
-use super::{capture, parse_caption_texts, search_wait, CaptionPiece, Read};
+use super::{capture, parse_caption_texts, search_wait, Read, Shared};
 use cidre::{arc, ax, cf, ns, objc};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,19 +36,20 @@ enum Exposed {
     Enhanced,
 }
 
-/// Reads captions until `stop` is set; runs on its own thread.
-pub fn run(stop: &AtomicBool) -> Vec<CaptionPiece> {
+/// Reads captions until told to stop; runs on its own thread.
+pub(super) fn run(shared: &Shared) {
+    let stop = &shared.stop;
     // Asking would show the system prompt in the middle of a recording.
     if !ax::is_process_trusted() {
         if !NO_PERMISSION_LOGGED.swap(true, Ordering::SeqCst) {
             log::info!("Meeting captions off: the app has no Accessibility permission");
         }
-        return Vec::new();
+        return;
     }
     // A browser that hangs must not hold up the reader.
     let _ = ax::UiElement::sys_wide().set_messaging_timeout_secs(1.0);
     let mut exposed = Exposures::default();
-    capture(stop, || find_meet_captions(&mut exposed.0, stop, false), |region| match caption_texts(region, stop) {
+    capture(shared, || find_meet_captions(&mut exposed.0, stop, false), |region| match caption_texts(region, stop) {
         Some(texts) => Read::Texts(texts),
         None => Read::Gone,
     })

@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -236,54 +236,93 @@ pub enum Captions {
     GoneSince(Instant),
 }
 
-static CAPTIONS: Mutex<Captions> = Mutex::new(Captions::Unknown);
+/// What a recording's reader thread shares with the rest of the app. Each
+/// recording has its own, so a reader that winds down late after a stop
+/// writes where nobody looks any more.
+struct Shared {
+    stop: AtomicBool,
+    log: Mutex<CaptionLog>,
+    captions: Mutex<Captions>,
+}
+
+impl Shared {
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    fn set_captions(&self, captions: Captions) {
+        *self.captions.lock().unwrap_or_else(|p| p.into_inner()) = captions;
+    }
+}
+
+/// The reader of the current recording.
+type Reader = (Arc<Shared>, JoinHandle<()>);
+static RUNNING: Mutex<Option<Reader>> = Mutex::new(None);
+
+/// Held by the reader that searches and reads. The next recording's reader
+/// waits for one still winding down, so slow ones never pile up on the
+/// browser.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// How long a stop waits for the reader to finish what it is doing.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 pub fn captions() -> Captions {
-    *CAPTIONS.lock().unwrap_or_else(|p| p.into_inner())
+    let running = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
+    running.as_ref().map_or(Captions::Unknown, |(shared, _)| *shared.captions.lock().unwrap_or_else(|p| p.into_inner()))
 }
-
-fn set_captions(captions: Captions) {
-    *CAPTIONS.lock().unwrap_or_else(|p| p.into_inner()) = captions;
-}
-
-/// The reader thread of the current recording and the flag that stops it.
-type Reader = (Arc<AtomicBool>, JoinHandle<Vec<CaptionPiece>>);
-static RUNNING: Mutex<Option<Reader>> = Mutex::new(None);
 
 /// Starts reading captions for a new recording.
 pub fn start() {
     set_paused(false);
     #[cfg(any(windows, target_os = "macos"))]
     {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let flag = stop_flag.clone();
         #[cfg(windows)]
-        let handle = std::thread::spawn(move || uia::run(&flag));
+        let reader = spawn(uia::run);
         #[cfg(target_os = "macos")]
-        let handle = std::thread::spawn(move || ax::run(&flag));
-        let previous = RUNNING.lock().unwrap_or_else(|p| p.into_inner()).replace((stop_flag, handle));
+        let reader = spawn(ax::run);
+        let previous = RUNNING.lock().unwrap_or_else(|p| p.into_inner()).replace(reader);
         // A reader left over from a recording that never stopped: let it
         // finish on its own rather than wait for it here.
-        if let Some((flag, _)) = previous {
-            flag.store(true, Ordering::SeqCst);
+        if let Some((shared, _)) = previous {
+            shared.stop.store(true, Ordering::SeqCst);
         }
     }
 }
 
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn spawn(run: impl FnOnce(&Shared) + Send + 'static) -> Reader {
+    let shared = Arc::new(Shared {
+        stop: AtomicBool::new(false),
+        log: Mutex::default(),
+        captions: Mutex::new(Captions::Unknown),
+    });
+    let theirs = shared.clone();
+    (shared, std::thread::spawn(move || run(&theirs)))
+}
+
 /// Stops reading and hands back what was captured (nothing off Windows and
-/// macOS). The reader may be in the middle of a slow read, so it is waited
-/// for off the async runtime's threads.
+/// macOS). A reader stuck in a slow search is left to end on its own.
 pub async fn stop() -> Vec<CaptionPiece> {
     let running = RUNNING.lock().unwrap_or_else(|p| p.into_inner()).take();
-    let Some((flag, handle)) = running else { return Vec::new() };
-    flag.store(true, Ordering::SeqCst);
-    match tokio::task::spawn_blocking(move || handle.join()).await {
-        Ok(Ok(pieces)) => pieces,
-        _ => {
-            log::warn!("Meeting caption reader panicked");
-            Vec::new()
-        }
+    match running {
+        Some(reader) => finish(reader).await,
+        None => Vec::new(),
     }
+}
+
+async fn finish((shared, thread): Reader) -> Vec<CaptionPiece> {
+    shared.stop.store(true, Ordering::SeqCst);
+    let asked = Instant::now();
+    while !thread.is_finished() && asked.elapsed() < STOP_WAIT {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if !thread.is_finished() {
+        log::warn!("Meeting caption reader is still busy; saving what it has read");
+    } else if thread.join().is_err() {
+        log::warn!("Meeting caption reader panicked");
+    }
+    let log = std::mem::take(&mut *shared.log.lock().unwrap_or_else(|p| p.into_inner()));
+    let pieces = log.into_pieces();
+    log::info!("Captured {} caption pieces", pieces.len());
+    pieces
 }
 
 /// Captions show up within a second of the words; a read takes a few ms.
@@ -317,10 +356,10 @@ enum Read {
 /// `find`, reads it with `read` and logs the new text against recording
 /// time, which is wall time minus pauses, like the audio's timestamps.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-fn capture<R>(stop: &AtomicBool, mut find: impl FnMut() -> Option<R>, mut read: impl FnMut(&R) -> Read) -> Vec<CaptionPiece> {
+fn capture<R>(shared: &Shared, mut find: impl FnMut() -> Option<R>, mut read: impl FnMut(&R) -> Read) {
     let mut clock = Duration::ZERO;
     let mut ticked = Instant::now();
-    let mut log = CaptionLog::default();
+    let mut turn = None;
     let mut region: Option<R> = None;
     let mut last_search: Option<Instant> = None;
     let mut misses = 0;
@@ -330,7 +369,7 @@ fn capture<R>(stop: &AtomicBool, mut find: impl FnMut() -> Option<R>, mut read: 
     // the pause. A region found by a later search is logged from its first
     // read, since its text was said while recording.
     let mut baseline = true;
-    while !stop.load(Ordering::SeqCst) {
+    while !shared.stop.load(Ordering::SeqCst) {
         let paused = PAUSED.load(Ordering::SeqCst);
         if !paused {
             clock += ticked.elapsed();
@@ -338,15 +377,24 @@ fn capture<R>(stop: &AtomicBool, mut find: impl FnMut() -> Option<R>, mut read: 
         ticked = Instant::now();
         if paused {
             baseline = true;
-            if captions() == Captions::Showing {
-                set_captions(Captions::Unknown);
+            let mut captions = shared.captions.lock().unwrap_or_else(|p| p.into_inner());
+            if *captions == Captions::Showing {
+                *captions = Captions::Unknown;
             }
+            drop(captions);
             // Search again as soon as the recording resumes.
             last_search = None;
             std::thread::sleep(READ_EVERY);
             continue;
         }
-        if region.is_none() && last_search.is_none_or(|t| t.elapsed() >= search_wait(misses)) {
+        if turn.is_none() {
+            turn = match TURN.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+        }
+        if turn.is_some() && region.is_none() && last_search.is_none_or(|t| t.elapsed() >= search_wait(misses)) {
             last_search = Some(Instant::now());
             region = find();
             if region.is_some() {
@@ -359,10 +407,11 @@ fn capture<R>(stop: &AtomicBool, mut find: impl FnMut() -> Option<R>, mut read: 
         }
         if let Some(found) = &region {
             let read = read(found);
-            set_captions(if matches!(read, Read::Gone) { Captions::GoneSince(Instant::now()) } else { Captions::Showing });
+            shared.set_captions(if matches!(read, Read::Gone) { Captions::GoneSince(Instant::now()) } else { Captions::Showing });
             match read {
                 Read::Texts(texts) => {
                     let blocks = parse_caption_texts(&texts);
+                    let mut log = shared.log.lock().unwrap_or_else(|p| p.into_inner());
                     if std::mem::take(&mut baseline) {
                         log.baseline(&blocks);
                     } else {
@@ -378,10 +427,6 @@ fn capture<R>(stop: &AtomicBool, mut find: impl FnMut() -> Option<R>, mut read: 
         }
         std::thread::sleep(READ_EVERY);
     }
-    set_captions(Captions::Unknown);
-    let pieces = log.into_pieces();
-    log::info!("Captured {} caption pieces", pieces.len());
-    pieces
 }
 
 #[cfg(test)]
@@ -411,6 +456,60 @@ mod tests {
             ]
         );
         assert!(parse_caption_texts(&texts(&[(11, "words with no speaker")])).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stop_does_not_wait_for_a_stuck_reader() {
+        let words = |t: &str| Read::Texts(texts(&[(2, "Ben"), (1, t)]));
+        let (stuck, is_stuck) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        // Logs one line, then hangs and only comes back after the stop.
+        let slow = spawn(move |shared| {
+            let mut stuck = Some(stuck);
+            let mut reads = 0;
+            let read = |_: &()| {
+                reads += 1;
+                match reads {
+                    1 => words("before"),
+                    2 => words("before the stop"),
+                    _ => {
+                        stuck.take().unwrap().send(()).unwrap();
+                        let _ = released.recv();
+                        words("before the stop and after")
+                    }
+                }
+            };
+            capture(shared, || Some(()), read);
+        });
+        let late = slow.0.clone();
+        is_stuck.await.unwrap();
+
+        let asked = Instant::now();
+        let pieces = finish(slow).await;
+        assert!(asked.elapsed() < STOP_WAIT + Duration::from_secs(1), "stop took {:?}", asked.elapsed());
+        assert_eq!(pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["the stop"]);
+
+        // The next recording's reader does not search beside the stuck one,
+        // and ends with its own recording.
+        let quick = || spawn(|shared| capture(shared, || Some(()), |_| Read::Partial));
+        let next = quick();
+        let waiting = next.0.clone();
+        let asked = Instant::now();
+        assert!(finish(next).await.is_empty());
+        assert!(asked.elapsed() < STOP_WAIT);
+        assert_eq!(*waiting.captions.lock().unwrap(), Captions::Unknown);
+
+        // Once it comes back, what it read stays its own and the recording
+        // running then gets its turn.
+        let next = quick();
+        release.send(()).unwrap();
+        let since = Instant::now();
+        while *next.0.captions.lock().unwrap() != Captions::Showing {
+            assert!(since.elapsed() < Duration::from_secs(10), "the next reader never got its turn");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*late.captions.lock().unwrap(), Captions::Showing);
+        assert!(finish(next).await.is_empty());
     }
 
     #[test]
