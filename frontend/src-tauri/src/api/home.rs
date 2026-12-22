@@ -358,7 +358,7 @@ mod tests {
 
         let voice = |label: &str| Voiceprint {
             label: label.into(), segments: 5, embedding: vec![1.0], name: Some("Dan".into()), dismissed: false,
-            heard_name: None, heard_dismissed: None, lines: 5,
+            heard_name: None, heard_dismissed: None, caption_name: None, caption_dismissed: None, lines: 5,
         };
         // Newest first: "a" two open guesses; "b" both voices named; "c" one
         // named, one only on a pinned line, so one open; "d" no folder.
