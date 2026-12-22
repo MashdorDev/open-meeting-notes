@@ -20,6 +20,7 @@ import { TranscriptRecovery } from '@/components/TranscriptRecovery';
 import { indexedDBService } from '@/services/indexedDBService';
 import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
+import { leaveMeeting } from '@/lib/leave-meeting';
 
 // Always mounted, so the chunk loads right after the page does. Mounting it on
 // open would delay the first click while Suspense waits to reveal it.
@@ -137,7 +138,7 @@ export default function Home() {
           action: result.meetingId ? {
             label: 'View Meeting',
             onClick: () => {
-              router.push(`/meeting-details?id=${result.meetingId}`);
+              void leaveMeeting(() => router.push(`/meeting-details?id=${result.meetingId}`));
             }
           } : undefined,
           duration: 10000,
@@ -154,7 +155,7 @@ export default function Home() {
         // Auto-navigate after a short delay
         if (result.meetingId) {
           setTimeout(() => {
-            router.push(`/meeting-details?id=${result.meetingId}`);
+            void leaveMeeting(() => router.push(`/meeting-details?id=${result.meetingId}`));
           }, 2000);
         }
       }

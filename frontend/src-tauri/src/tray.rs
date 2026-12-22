@@ -124,9 +124,16 @@ fn start_recording_via_home<R: Runtime>(app: &AppHandle<R>) {
 
     log::info!("Emitting start recording event from tray");
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.eval("sessionStorage.setItem('autoStartRecording', 'true')"); // Set the flag to start recording automatically
-        let _ = window.eval("window.location.assign('/')");
+        // The page saves an open summary edit first, then loads home.
+        let _ = window.eval("window.dispatchEvent(new CustomEvent('start-recording-from-tray'))");
     }
+}
+
+/// The page stayed where it was: its summary edit could not be saved.
+#[tauri::command]
+pub fn tray_start_blocked<R: Runtime>(app: AppHandle<R>) {
+    focus_main_window(&app);
+    update_tray_menu(&app);
 }
 
 /// Call detection's Stop, after it checked the recording is the one for that

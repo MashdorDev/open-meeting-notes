@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef, forwardRef, useImperativeHandle } from 'react';
 import dynamic from 'next/dynamic';
-import { Summary, SummaryDataResponse, SummaryFormat, BlockNoteBlock } from '@/types';
+import { MeetingSummary, Summary, SummaryDataResponse, SummaryFormat, BlockNoteBlock } from '@/types';
 import { AISummary } from './index';
 import { Block } from '@blocknote/core';
 import { useCreateBlockNote } from '@blocknote/react';
@@ -16,7 +16,7 @@ const Editor = dynamic(() => import('../BlockNoteEditor/Editor'), { ssr: false }
 
 interface BlockNoteSummaryViewProps {
   summaryData: SummaryDataResponse | Summary | null;
-  onSave?: (data: { markdown?: string; summary_json?: BlockNoteBlock[] }) => Promise<void>;
+  onSave: (data: MeetingSummary, onlyIfCurrent: boolean) => Promise<void>;
   onSummaryChange?: (summary: Summary) => void;
   status?: 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
   error?: string | null;
@@ -30,7 +30,8 @@ interface BlockNoteSummaryViewProps {
 }
 
 export interface BlockNoteSummaryViewRef {
-  saveSummary: () => Promise<void>;
+  /** With onlyIfCurrent, fails instead of replacing a summary that changed since it was opened. */
+  saveSummary: (onlyIfCurrent?: boolean) => Promise<void>;
   getMarkdown: () => Promise<string>;
   isDirty: boolean;
 }
@@ -79,7 +80,8 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
   const { format, data } = detectSummaryFormat(summaryData);
   const [isDirty, setIsDirty] = useState(false);
   const [currentBlocks, setCurrentBlocks] = useState<Block[]>([]);
-  const [isSaving, setIsSaving] = useState(false);
+  const unsavedRef = useRef<Block[] | Summary | null>(null);
+  const lastSaveRef = useRef<Promise<void>>(Promise.resolve());
   const isContentLoaded = useRef(false);
 
   // Create BlockNote editor for markdown parsing
@@ -124,9 +126,16 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
     // Only set dirty flag if content has finished loading
     if (isContentLoaded.current) {
       setCurrentBlocks(blocks);
+      unsavedRef.current = blocks;
       setIsDirty(true);
     }
   }, []);
+
+  const handleLegacyChange = useCallback((summary: Summary) => {
+    unsavedRef.current = summary;
+    setIsDirty(true);
+    onSummaryChange?.(summary);
+  }, [onSummaryChange]);
 
   // Notify parent of dirty state changes
   useEffect(() => {
@@ -135,36 +144,36 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
     }
   }, [isDirty, onDirtyChange]);
 
-  const handleSave = useCallback(async () => {
-    if (!onSave || !isDirty) return;
+  const saveUnsaved = useCallback(async (onlyIfCurrent: boolean) => {
+    const unsaved = unsavedRef.current;
+    if (!unsaved) return;
 
-    setIsSaving(true);
-    try {
-      console.log('💾 Saving BlockNote content...');
-
-      // Generate markdown from current blocks; preserve BlockNote JSON even if markdown conversion fails.
-      const markdownResult = await blocksToMarkdownSafely(editor, currentBlocks, {
+    let saveData: MeetingSummary;
+    if (Array.isArray(unsaved)) {
+      // Generate markdown from the edited blocks; preserve BlockNote JSON even if markdown conversion fails.
+      const { markdown } = await blocksToMarkdownSafely(editor, unsaved, {
         source: 'BlockNoteSummaryView.handleSave',
       });
-
-      const saveData: { markdown?: string; summary_json?: BlockNoteBlock[] } = {
-        summary_json: currentBlocks as unknown as BlockNoteBlock[]
-      };
-
-      if (markdownResult.markdown !== undefined) {
-        saveData.markdown = markdownResult.markdown;
-      }
-
-      await onSave(saveData);
-      setIsDirty(false);
-      console.log('✅ Save successful');
-    } catch (error) {
-      console.error('❌ Save failed:', error);
-      throw error;
-    } finally {
-      setIsSaving(false);
+      saveData = { summary_json: unsaved as unknown as BlockNoteBlock[] };
+      if (markdown !== undefined) saveData.markdown = markdown;
+    } else {
+      saveData = unsaved;
     }
-  }, [onSave, isDirty, currentBlocks, editor]);
+
+    await onSave(saveData, onlyIfCurrent);
+    // Text typed during the save is still unsaved.
+    if (unsavedRef.current === unsaved) {
+      unsavedRef.current = null;
+      setIsDirty(false);
+    }
+  }, [onSave, editor]);
+
+  // One save at a time, so each is based on the one before it.
+  const handleSave = useCallback((onlyIfCurrent = false) => {
+    const save = lastSaveRef.current.then(() => saveUnsaved(onlyIfCurrent));
+    lastSaveRef.current = save.catch(error => console.error('Summary save failed:', error));
+    return save;
+  }, [saveUnsaved]);
 
   // Expose methods to parent via ref
   useImperativeHandle(ref, () => ({
@@ -216,8 +225,10 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
         return '';
       }
     },
-    isDirty
-  }), [handleSave, isDirty, editor, format, currentBlocks, data]);
+    get isDirty() {
+      return unsavedRef.current !== null;
+    }
+  }), [handleSave, editor, format, currentBlocks, data]);
 
   // Render legacy format
   if (format === 'legacy') {
@@ -227,7 +238,7 @@ export const BlockNoteSummaryView = forwardRef<BlockNoteSummaryViewRef, BlockNot
         summary={summaryData as Summary}
         status={status}
         error={error}
-        onSummaryChange={onSummaryChange || (() => { })}
+        onSummaryChange={handleLegacyChange}
         onRegenerateSummary={onRegenerateSummary || (() => { })}
         meeting={meeting}
       />

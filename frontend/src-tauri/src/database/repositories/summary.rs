@@ -18,10 +18,12 @@ impl SummaryProcessesRepository {
             .await
     }
 
+    /// With `replacing`, saves only while that is still the stored result.
     pub async fn update_meeting_summary(
         pool: &SqlitePool,
         meeting_id: &str,
         summary: &Value,
+        replacing: Option<&str>,
     ) -> Result<bool, sqlx::Error> {
         let mut transaction = pool.begin().await?;
 
@@ -47,10 +49,11 @@ impl SummaryProcessesRepository {
             return Ok(false);
         }
         let now = Utc::now();
-        let update = sqlx::query("UPDATE summary_processes SET result = ?, updated_at = ? WHERE meeting_id = ?")
+        let update = sqlx::query("UPDATE summary_processes SET result = ?1, updated_at = ?2 WHERE meeting_id = ?3 AND (?4 IS NULL OR result = ?4)")
             .bind(&result_json.unwrap())
             .bind(now)
             .bind(meeting_id)
+            .bind(replacing)
             .execute(&mut *transaction)
             .await?;
         if update.rows_affected() == 0 {
@@ -349,6 +352,22 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "PENDING");
+    }
+
+    #[tokio::test]
+    async fn a_save_does_not_replace_a_result_it_was_not_based_on() {
+        let pool = test_pool().await;
+        sqlx::query("CREATE TABLE meetings (id TEXT PRIMARY KEY, updated_at TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO meetings (id) VALUES ('m')").execute(&pool).await.unwrap();
+        seed_pending(&pool, "m", Utc::now(), Some("newer"), None).await;
+        let edit = json!({"markdown": "edit"});
+        let save = |replacing| SummaryProcessesRepository::update_meeting_summary(&pool, "m", &edit, replacing);
+
+        assert!(!save(Some("older")).await.unwrap());
+        let kept: String = sqlx::query_scalar("SELECT result FROM summary_processes").fetch_one(&pool).await.unwrap();
+        assert_eq!(kept, "newer");
+        assert!(save(Some("newer")).await.unwrap());
+        assert!(save(None).await.unwrap());
     }
 
     // Sync copies summary_processes but not transcript_chunks.

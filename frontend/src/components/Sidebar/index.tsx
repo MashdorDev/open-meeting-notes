@@ -5,6 +5,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { ChevronDown, ChevronRight, File, Settings, ChevronLeftCircle, ChevronRightCircle, Calendar, StickyNote, Home, Trash2, Mic, Square, Plus, Search, Pencil, NotebookPen, SearchIcon, X, Upload, Download } from 'lucide-react';
 import { SyncStatusLine } from './SyncStatusLine';
 import { useRouter, usePathname } from 'next/navigation';
+import { leaveMeeting } from '@/lib/leave-meeting';
 import { useSidebar } from './SidebarProvider';
 import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
 import { ConfirmationModal } from '../ConfirmationModel/confirmation-modal';
@@ -353,6 +354,7 @@ const Sidebar: React.FC = () => {
       // If deleting the active meeting, navigate to home
       if (currentMeeting?.id === itemId) {
         setCurrentMeeting({ id: 'intro-call', title: '+ New Call' });
+        // Nothing left to save an edit to.
         router.push('/');
       }
     } catch (error) {
@@ -468,7 +470,7 @@ const Sidebar: React.FC = () => {
           <Tooltip>
             <TooltipTrigger asChild>
               <button
-                onClick={() => router.push('/')}
+                onClick={() => void leaveMeeting(() => router.push('/'))}
                 className={`p-2 rounded-lg transition-colors duration-150 ${isHomePage ? 'bg-gray-100' : 'hover:bg-gray-100'
                   }`}
               >
@@ -537,7 +539,7 @@ const Sidebar: React.FC = () => {
             <TooltipTrigger asChild>
               <button
                 aria-label="Settings"
-                onClick={() => pathname === '/feedback' ? router.replace('/settings') : router.push('/settings')}
+                onClick={() => void leaveMeeting(() => pathname === '/feedback' ? router.replace('/settings') : router.push('/settings'))}
                 className={`p-2 rounded-lg transition-colors duration-150 ${isSettingsPage ? 'bg-gray-100' : 'hover:bg-gray-100'
                   }`}
               >
@@ -604,10 +606,12 @@ const Sidebar: React.FC = () => {
             if (item.type === 'folder') {
               toggleFolder(item.id);
             } else {
-              setCurrentMeeting({ id: item.id, title: item.title });
               const basePath = item.id.startsWith('intro-call') ? '/' :
                 item.id.includes('-') ? `/meeting-details?id=${item.id}` : `/notes/${item.id}`;
-              router.push(basePath);
+              void leaveMeeting(() => {
+                setCurrentMeeting({ id: item.id, title: item.title });
+                router.push(basePath);
+              });
             }
           }}
         >
@@ -751,7 +755,7 @@ const Sidebar: React.FC = () => {
           <div className="flex-shrink-0">
             {!isCollapsed && (
               <div
-                onClick={() => router.push('/')}
+                onClick={() => void leaveMeeting(() => router.push('/'))}
                 className="p-3  text-lg font-semibold items-center hover:bg-gray-100 h-10   flex mx-3 mt-3 rounded-lg cursor-pointer"
               >
                 <Home className="w-4 h-4 mr-2" />
@@ -830,7 +834,7 @@ const Sidebar: React.FC = () => {
             )}
 
             <button
-              onClick={() => pathname === '/feedback' ? router.replace('/settings') : router.push('/settings')}
+              onClick={() => void leaveMeeting(() => pathname === '/feedback' ? router.replace('/settings') : router.push('/settings'))}
               className="w-full flex items-center justify-center px-3 py-1.5 mt-1 mb-1 text-sm font-medium text-gray-700 bg-gray-200 hover:bg-gray-300 rounded-lg transition-colors shadow-sm"
             >
               <Settings className="w-4 h-4 mr-2" />

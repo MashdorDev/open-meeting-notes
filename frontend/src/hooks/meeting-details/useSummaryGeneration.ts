@@ -77,7 +77,7 @@ interface UseSummaryGenerationProps {
   selectedTemplate: string;
   onMeetingUpdated?: () => Promise<void>;
   updateMeetingTitle: (title: string) => void;
-  setAiSummary: (summary: MeetingSummary | null) => void;
+  setAiSummary: (summary: MeetingSummary | null, stored: unknown) => void;
   onOpenModelSettings?: () => void;
 }
 
@@ -191,7 +191,7 @@ export function useSummaryGeneration({
         return;
       }
       const restoredSummary = parseSummaryContent(existing.data);
-      setAiSummary(restoredSummary);
+      setAiSummary(restoredSummary, existing.data);
       setSummaryStatus(restoredSummary ? 'completed' : 'idle');
       setSummaryError(null);
       activeProcessIdRef.current = null;
@@ -219,7 +219,7 @@ export function useSummaryGeneration({
         }
         const restoredSummary = parseSummaryContent(existing.data);
         if (restoredSummary) {
-          setAiSummary(restoredSummary);
+          setAiSummary(restoredSummary, existing.data);
           setSummaryStatus('completed');
           setSummaryError(null);
           toast.error('Failed to regenerate summary', {
@@ -248,7 +248,7 @@ export function useSummaryGeneration({
       if (meetingName) {
         updateMeetingTitle(meetingName);
       }
-      setAiSummary(summary);
+      setAiSummary(summary, pollingResult.data);
       setSummaryStatus('completed');
       activeProcessIdRef.current = null;
       setSummaryError(null);

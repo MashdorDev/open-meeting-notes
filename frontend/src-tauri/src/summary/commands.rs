@@ -91,12 +91,16 @@ enum MeetingFolderResolution {
 /// Saves a meeting summary (Native SQLx implementation)
 ///
 /// Expected format: { "markdown": "...", "summary_json": [...BlockNote blocks...] }
+///
+/// `base` is the summary the edit started from. With it, nothing is saved when
+/// the stored summary is a different one by now (generated again, or synced).
 #[tauri::command]
 pub async fn api_save_meeting_summary<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
     summary: serde_json::Value,
+    base: Option<serde_json::Value>,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
@@ -108,14 +112,26 @@ pub async fn api_save_meeting_summary<R: Runtime>(
     }
     let pool = state.db_manager.pool();
 
+    let mut replacing = None;
+    if let Some(base) = &base {
+        let stored = SummaryProcessesRepository::get_summary_data(pool, &meeting_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|process| process.result);
+        if SummaryService::running_since(&meeting_id).is_some() || !is_stored_summary(base, stored.as_deref()) {
+            return Err(SUMMARY_CHANGED.into());
+        }
+        replacing = stored;
+    }
 
-    match SummaryProcessesRepository::update_meeting_summary(pool, &meeting_id, &summary).await {
+    match SummaryProcessesRepository::update_meeting_summary(pool, &meeting_id, &summary, replacing.as_deref()).await {
         Ok(true) => {
             log_info!("Summary saved successfully for meeting_id: {}", meeting_id);
             Ok(serde_json::json!({
                 "message": "Meeting summary saved successfully"
             }))
         }
+        Ok(false) if base.is_some() => Err(SUMMARY_CHANGED.into()),
         Ok(false) => {
             log_warn!(
                 "Meeting not found or invalid JSON for meeting_id: {}",
@@ -244,6 +260,24 @@ async fn resolve_meeting_folder(
     };
 
     Ok(MeetingFolderResolution::Folder(PathBuf::from(folder_path)))
+}
+
+const SUMMARY_CHANGED: &str = "A different summary was saved since this one was opened. Press Save to replace it with this one.";
+
+/// Whether `base` is what is stored. It comes from api_get_summary, which cleans
+/// the stored text, or from the last save, which does not. The translation cache
+/// is left out: its settings come back from the page as 1 where 1.0 is stored.
+fn is_stored_summary(base: &serde_json::Value, stored: Option<&str>) -> bool {
+    let shown = |summary| {
+        let mut summary = redact_flagged_reasoning(summary);
+        if let Some(object) = summary.as_object_mut() {
+            object.remove("english_cache");
+        }
+        summary
+    };
+    stored
+        .and_then(|stored| serde_json::from_str(stored).ok())
+        .is_some_and(|stored| shown(stored) == shown(base.clone()))
 }
 
 fn blocknote_has_visible_text(value: &serde_json::Value) -> bool {
@@ -642,6 +676,22 @@ mod tests {
         SummaryService::register_cancellation_token(&id, started_at + chrono::Duration::seconds(1));
         assert_eq!(shown(), "cancelled");
         assert_eq!(shown_status("COMPLETED", None, None), "completed");
+    }
+
+    #[test]
+    fn stored_summary_matches_as_read_and_as_saved() {
+        let saved = json!({"markdown": "Plan\n", "summary_json": []});
+        let stored = saved.to_string();
+        let read = redact_flagged_reasoning(saved.clone());
+        assert_ne!(read, saved);
+        assert!(is_stored_summary(&read, Some(&stored)));
+        assert!(is_stored_summary(&saved, Some(&stored)));
+        assert!(!is_stored_summary(&json!({"markdown": "Other"}), Some(&stored)));
+        assert!(!is_stored_summary(&saved, None));
+
+        let stored = r#"{"markdown":"Plan","english_cache":{"source":{"top_p":1.0}}}"#;
+        let from_page = json!({"markdown": "Plan", "english_cache": {"source": {"top_p": 1}}});
+        assert!(is_stored_summary(&from_page, Some(stored)));
     }
 
     #[test]

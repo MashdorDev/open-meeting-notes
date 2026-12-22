@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Loader2 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
+import { leaveMeeting } from '@/lib/leave-meeting';
 import { toast } from 'sonner';
 import {
   Dialog,
@@ -74,7 +75,7 @@ export function SparkImportDialog({ open, onOpenChange }: SparkImportDialogProps
 
   const openMeeting = (meetingId: string) => {
     onOpenChange(false);
-    router.push(`/meeting-details?id=${meetingId}`);
+    void leaveMeeting(() => router.push(`/meeting-details?id=${meetingId}`));
   };
 
   const handleImport = async (meeting: SparkMeeting) => {

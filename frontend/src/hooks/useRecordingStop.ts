@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
+import { leaveMeeting } from '@/lib/leave-meeting';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { useTranscripts } from '@/contexts/TranscriptContext';
@@ -61,7 +62,6 @@ export function useRecordingStop(
 
   const {
     refetchMeetings,
-    setCurrentMeeting,
     setMeetings,
     meetings,
     setIsMeetingActive,
@@ -302,22 +302,7 @@ export function useRecordingStop(
           // Clean up IndexedDB meeting ID (redundant with markMeetingAsSaved cleanup, but ensures cleanup)
           sessionStorage.removeItem('indexeddb_current_meeting_id');
 
-          // Refetch meetings and set current meeting
           await refetchMeetings();
-
-          try {
-            const meetingData = await storageService.getMeeting(meetingId);
-            if (meetingData) {
-              setCurrentMeeting({
-                id: meetingId,
-                title: meetingData.title
-              });
-              console.log('✅ Current meeting set:', meetingData.title);
-            }
-          } catch (error) {
-            console.warn('Could not fetch meeting details, using ID only:', error);
-            setCurrentMeeting({ id: meetingId, title: savedMeetingName || meetingTitle || 'New Meeting' });
-          }
 
           // Mark as completed
           setStatus(RecordingStatus.COMPLETED);
@@ -328,7 +313,7 @@ export function useRecordingStop(
             action: {
               label: 'View Meeting',
               onClick: () => {
-                router.push(`/meeting-details?id=${meetingId}`);
+                void leaveMeeting(() => router.push(`/meeting-details?id=${meetingId}`));
                 Analytics.trackButtonClick('view_meeting_from_toast', 'recording_complete');
               }
             },
@@ -337,7 +322,7 @@ export function useRecordingStop(
 
           // Auto-navigate after a short delay with source parameter
           setTimeout(() => {
-            router.push(`/meeting-details?id=${meetingId}&source=recording`);
+            void leaveMeeting(() => router.push(`/meeting-details?id=${meetingId}&source=recording`));
             clearTranscripts()
             Analytics.trackPageView('meeting_details');
 
@@ -430,7 +415,6 @@ export function useRecordingStop(
     meetingTitle,
     markMeetingAsSaved,
     refetchMeetings,
-    setCurrentMeeting,
     setMeetings,
     meetings,
     setIsMeetingActive,

@@ -884,6 +884,7 @@ pub fn run() {
             call_detect::list_call_apps,
             call_detect::mark_recording_for_call,
             call_detect::stop_recording_for_call,
+            tray::tray_start_blocked,
             call_hud::call_hud_prompt,
             call_hud::call_hud_fit,
             call_hud::call_hud_action,
