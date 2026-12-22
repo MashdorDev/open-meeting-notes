@@ -13,8 +13,8 @@ use tokio::io::AsyncReadExt;
 
 /// What a meeting folder holds that another machine needs. Checkpoints and
 /// speakers-live.json are for recovering a recording on this machine.
-const FILES: [&str; 7] =
-    ["audio.mp4", "speakers.json", "captions.json", "speaker-folds.json", "own-voice.json", "metadata.json", "transcripts.json"];
+const FILES: [&str; 8] =
+    ["audio.mp4", "speakers.json", "captions.json", "captions-dismissed.json", "speaker-folds.json", "own-voice.json", "metadata.json", "transcripts.json"];
 /// Well under Cloudflare's 100 MB limit on request bodies.
 const PART: usize = 16 * 1024 * 1024;
 /// One part up, or a whole file down, on a slow line: the whole-request

@@ -30,7 +30,7 @@ does no transcription and needs no GPU.
 | Notes | `meeting_notes` |
 | Other-side names | `meeting_other_speakers` |
 | Voice samples (profiles are built from these) | `voice_samples` |
-| `audio.mp4`, `speakers.json`, `captions.json`, `speaker-folds.json`, `own-voice.json`, `metadata.json`, `transcripts.json` | meeting folder |
+| `audio.mp4`, `speakers.json`, `captions.json`, `captions-dismissed.json`, `speaker-folds.json`, `own-voice.json`, `metadata.json`, `transcripts.json` | meeting folder |
 
 Never synced: `settings` and `transcript_settings` (API keys, model choice per
 machine), word fixes, models, logs.

@@ -5,7 +5,9 @@
 //! name is offered like the other guesses: Dor confirms or dismisses it.
 //!
 //! A call-side line without a voice (too short to tell) joins the voice of
-//! the caption speaker who clearly said it.
+//! the caption speaker who clearly said it, or gets a label of its own,
+//! "Priya Shah (captions)", when that speaker has no voice here. Such a label
+//! has no voiceprint, so naming it never adds to a person's voice profile.
 
 use crate::audio::transcription::word_fixes::bare;
 use crate::meeting_captions::{read_captions, CaptionPiece};
@@ -34,6 +36,10 @@ const MIN_SHARE: f64 = 0.7;
 /// 86 with 3 to 7 words); lines of 1 or 2 words were right for only 18 of 21.
 const MIN_LINE_WORDS: usize = 3;
 const MIN_LINE_COVER: f64 = 0.6;
+/// Ends the label of a speaker known only from the captions.
+const CAPTION_LABEL_END: &str = " (captions)";
+/// The caption-only speakers Dor said are wrong, as a JSON list of names.
+const CAPTION_DISMISSED_FILE: &str = "captions-dismissed.json";
 
 /// A transcript line. `label` is the call-side voice; mic lines have none
 /// and are never named, but take part in matching so the user's own
@@ -76,6 +82,11 @@ pub fn names_from_captions(lines: &[CaptionLine], pieces: &[CaptionPiece]) -> Ve
         .collect();
     named.sort();
     named
+}
+
+/// The speaker a caption-only label stands for; None for a real voice.
+pub(crate) fn caption_only_speaker(label: &str) -> Option<&str> {
+    label.strip_suffix(CAPTION_LABEL_END)
 }
 
 /// The words compared, with a word said several times in a row kept once:
@@ -153,7 +164,7 @@ pub async fn name_voices_from_captions<R: Runtime>(app: AppHandle<R>, pool: Sqli
     let lines: Vec<CaptionLine> = rows
         .into_iter()
         .map(|(source, label, start, end, text)| CaptionLine {
-            label: label.filter(|_| source == "system"),
+            label: label.filter(|l| source == "system" && caption_only_speaker(l).is_none()),
             start,
             end,
             text,
@@ -200,7 +211,9 @@ fn store_caption_names(folder: &Path, named: &[(String, String)]) -> std::io::Re
 }
 
 /// Labels each call-side line that has no voice and no name with the voice
-/// of the caption speaker who said it. Returns how many it labelled.
+/// of the caption speaker who said it, or with a caption-only label. A
+/// caption-only label from an earlier run is worked out again. Returns how
+/// many lines have a caption speaker.
 async fn label_lines_from_captions(
     pool: &SqlitePool,
     meeting_id: &str,
@@ -208,9 +221,9 @@ async fn label_lines_from_captions(
     pieces: &[CaptionPiece],
     named: &[(String, String)],
 ) -> Result<usize, sqlx::Error> {
-    let lines: Vec<(String, f64, f64, String)> = sqlx::query_as(
-        "SELECT id, audio_start_time, audio_end_time, transcript FROM transcripts
-         WHERE meeting_id = ? AND speaker = 'system' AND speaker_name IS NULL AND speaker_label IS NULL
+    let lines: Vec<(String, Option<String>, f64, f64, String)> = sqlx::query_as(
+        "SELECT id, speaker_label, audio_start_time, audio_end_time, transcript FROM transcripts
+         WHERE meeting_id = ? AND speaker = 'system' AND speaker_name IS NULL
            AND audio_start_time IS NOT NULL AND audio_end_time IS NOT NULL",
     )
     .bind(meeting_id)
@@ -229,15 +242,24 @@ async fn label_lines_from_captions(
     .into_iter()
     .collect();
     let guesses = crate::api::api::folder_speaker_guesses(folder, crate::api::api::GuessUse::Shown);
+    let dismissed = read_dismissed(folder);
 
     let mut labelled = 0;
     let mut tx = pool.begin().await?;
-    for (id, start, end, text) in lines {
-        let line = CaptionLine { label: None, start, end, text };
-        let Some(label) = speaker_of_line(&line, pieces).and_then(|s| voice_of_speaker(s, named, &given, &guesses)) else {
+    for (id, old, start, end, text) in lines {
+        if old.as_deref().is_some_and(|l| caption_only_speaker(l).is_none()) {
             continue;
-        };
-        labelled += 1;
+        }
+        let line = CaptionLine { label: None, start, end, text };
+        let label = speaker_of_line(&line, pieces).and_then(|speaker| {
+            voice_of_speaker(speaker, named, &given, &guesses).or_else(|| {
+                (!dismissed.iter().any(|d| d == speaker)).then(|| format!("{speaker}{CAPTION_LABEL_END}"))
+            })
+        });
+        labelled += label.is_some() as usize;
+        if label == old {
+            continue;
+        }
         // With the name Dor gave the voice, like its other lines.
         sqlx::query(
             "UPDATE transcripts SET speaker_label = ?1, speaker_name =
@@ -276,6 +298,53 @@ fn voice_of_speaker(
         .map(|(l, _)| l)
         .min();
     by_hand.or(by_captions).cloned()
+}
+
+fn read_dismissed(folder: &Path) -> Vec<String> {
+    std::fs::read(folder.join(CAPTION_DISMISSED_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Dor said a caption-only speaker is wrong: its unnamed lines lose the
+/// label, and a later run does not give it back.
+pub(crate) async fn dismiss_caption_speaker(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    folder: &Path,
+    label: &str,
+    speaker: &str,
+) -> Result<(), String> {
+    let mut dismissed = read_dismissed(folder);
+    if !dismissed.iter().any(|d| d == speaker) {
+        dismissed.push(speaker.to_string());
+        let json = serde_json::to_vec(&dismissed).map_err(|e| e.to_string())?;
+        std::fs::write(folder.join(CAPTION_DISMISSED_FILE), json).map_err(|e| format!("Not saved: {e}"))?;
+    }
+    sqlx::query("UPDATE transcripts SET speaker_label = NULL WHERE meeting_id = ? AND speaker_label = ? AND speaker_name IS NULL")
+        .bind(meeting_id)
+        .bind(label)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("Database error: {e}"))?;
+    Ok(())
+}
+
+/// The (meeting id, label) of each caption-only speaker in these meetings
+/// who still has a line without a name.
+pub(crate) async fn caption_only_labels(
+    pool: &SqlitePool,
+    meeting_ids: &[&str],
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT meeting_id, speaker_label FROM transcripts
+         WHERE meeting_id IN (SELECT value FROM json_each(?)) AND speaker_label IS NOT NULL AND speaker_name IS NULL",
+    )
+    .bind(serde_json::json!(meeting_ids).to_string())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().filter(|(_, l)| caption_only_speaker(l).is_some()).collect())
 }
 
 async fn meeting_folder(pool: &SqlitePool, meeting_id: &str) -> Option<PathBuf> {
@@ -430,7 +499,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_line_without_a_voice_joins_the_voice_of_its_speaker() {
+    async fn a_line_without_a_voice_joins_its_speaker_or_gets_a_caption_label() {
         use crate::diarization::voiceprints::{read_voiceprints, write_voiceprints};
         let pool = meeting(&[
             ("gus", Some("Speaker 1"), None, 0, "we should ship the website before the holiday rush"),
@@ -455,14 +524,19 @@ mod tests {
         ];
         let label = || label_lines_from_captions(&pool, "m1", folder.path(), &pieces, &named);
 
-        assert_eq!(label().await.unwrap(), 2);
+        assert_eq!(label().await.unwrap(), 3);
         assert_eq!(row(&pool, "short-gus").await, (some("Speaker 1"), None));
-        assert_eq!(row(&pool, "short-ana").await, (None, None));
+        assert_eq!(row(&pool, "short-ana").await, (some("Ana Silva (captions)"), None));
         assert_eq!(row(&pool, "by-hand").await, (None, some("Ben")));
         assert_eq!(row(&pool, "ben").await, (some("Speaker 2"), some("Ben Ortiz")));
         // The voice Dor named: the line gets its name too.
         assert_eq!(row(&pool, "short-ben").await, (some("Speaker 2"), some("Ben Ortiz")));
         assert_eq!(read_voiceprints(folder.path()).unwrap(), before);
+
+        // A rejected speaker stays away on the next run.
+        dismiss_caption_speaker(&pool, "m1", folder.path(), "Ana Silva (captions)", "Ana Silva").await.unwrap();
+        label().await.unwrap();
+        assert_eq!(row(&pool, "short-ana").await, (None, None));
     }
 
     #[test]
@@ -478,5 +552,24 @@ mod tests {
         // Guessed from the voice, or dismissed.
         assert_eq!(voice_of_speaker("Ana Silva", &[], &HashMap::new(), &guesses), None);
         assert_eq!(voice_of_speaker("Ana Silva", &named, &HashMap::new(), &HashMap::new()), None);
+    }
+
+    #[tokio::test]
+    async fn a_caption_label_is_worked_out_again_until_dor_names_it() {
+        let pool = meeting(&[
+            ("renamed", Some("Ana Silva (captions)"), Some("Ana"), 0, "words the captions never had"),
+            ("stale", Some("Ben Ortiz (captions)"), None, 0, "other words they never had"),
+            ("new", None, None, 0, "see you on Monday"),
+        ])
+        .await;
+        // Every line of Ana's has a name, so only Ben is left to confirm.
+        let ben = ("m1".to_string(), "Ben Ortiz (captions)".to_string());
+        assert_eq!(caption_only_labels(&pool, &["m1"]).await.unwrap(), vec![ben]);
+        let folder = tempfile::tempdir().unwrap();
+        let pieces = [piece("Ana Silva", 21.0, "see you on Monday")];
+        label_lines_from_captions(&pool, "m1", folder.path(), &pieces, &[]).await.unwrap();
+        assert_eq!(row(&pool, "renamed").await, (some("Ana Silva (captions)"), some("Ana")));
+        assert_eq!(row(&pool, "stale").await, (None, None));
+        assert_eq!(row(&pool, "new").await, (some("Ana Silva (captions)"), some("Ana")));
     }
 }

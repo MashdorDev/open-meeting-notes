@@ -7,6 +7,9 @@ import { TranscriptSegmentData } from '@/types';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 
+/** A speaker the captions named but no voice was heard for (caption_names.rs). */
+export const isCaptionOnlyLabel = (label?: string) => !!label?.endsWith(' (captions)');
+
 interface SpeakerNameEditorProps {
   meetingId: string;
   /** The line whose speaker is being named; null closes the dialog. */
@@ -19,7 +22,7 @@ interface SpeakerNameEditorProps {
   /** The ids of the lines whose name changed, and the new name. */
   onSaved: (transcriptIds: string[], name: string | null) => Promise<void> | void;
   /** The guess for this voice was marked wrong. */
-  onGuessDismissed: (speakerLabel: string) => void;
+  onGuessDismissed: (speakerLabel: string) => Promise<void> | void;
   /** The voice was the user's own, and its lines moved to the user's side. */
   onMarkedAsMe: () => Promise<void> | void;
 }
@@ -63,7 +66,7 @@ export function SpeakerNameEditor({ meetingId, segment, guess, suggestions, onCl
     setSaving(true);
     try {
       await invoke('dismiss_speaker_guess', { meetingId, speakerLabel: segment.speakerLabel });
-      onGuessDismissed(segment.speakerLabel);
+      await onGuessDismissed(segment.speakerLabel);
       onClose();
     } catch (error) {
       console.error('Failed to dismiss speaker guess:', error);
@@ -92,6 +95,8 @@ export function SpeakerNameEditor({ meetingId, segment, guess, suggestions, onCl
 
   const trimmed = name.trim();
   const label = segment?.speakerLabel;
+  // Known only from the call's captions: there is no voice to remember.
+  const captionOnly = isCaptionOnlyLabel(label);
 
   return (
     <Dialog open={segment !== null} onOpenChange={open => { if (!open) onClose(); }}>
@@ -121,7 +126,7 @@ export function SpeakerNameEditor({ meetingId, segment, guess, suggestions, onCl
           />
         </label>
 
-        {label && (
+        {label && !captionOnly && (
           <button
             type="button"
             disabled={saving}

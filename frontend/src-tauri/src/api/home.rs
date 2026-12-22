@@ -2,6 +2,7 @@
 //! with a line of their summary and how many action items it has, the
 //! meetings that still need something from Dor, and this week's totals.
 
+use crate::diarization::caption_names::caption_only_labels;
 use crate::api::api::{folder_speaker_guesses, named_voices, recent_meetings, GuessUse, RecentMeeting};
 use crate::database::models::DateTimeUtc;
 use crate::state::AppState;
@@ -145,6 +146,7 @@ async fn home_overview(pool: &SqlitePool, week_start: DateTime<Utc>, now: DateTi
         rows.iter().filter(|r| r.created_at.0 >= attention_since).map(|r| r.id.as_str()).collect();
     // Unknown when the lookup fails: then no names are asked for.
     let named = named_voices(pool, &attention_ids).await.ok();
+    let caption_only = caption_only_labels(pool, &attention_ids).await.unwrap_or_default();
     for MeetingRow { id, title, created_at, folder_path, duration, status, has_result, updated_at, .. } in rows {
         if created_at.0 >= week_start {
             week_meetings += 1;
@@ -158,6 +160,7 @@ async fn home_overview(pool: &SqlitePool, week_start: DateTime<Utc>, now: DateTi
         let open = match (&named, &folder_path) {
             (Some(named), Some(folder)) => folder_speaker_guesses(Path::new(folder), GuessUse::Shown)
                 .into_keys()
+                .chain(caption_only.iter().filter(|(meeting, _)| *meeting == id).map(|(_, label)| label.clone()))
                 .filter(|label| !named.contains(&(id.clone(), label.clone())))
                 .count(),
             _ => 0,

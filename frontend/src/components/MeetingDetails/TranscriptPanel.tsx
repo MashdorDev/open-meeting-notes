@@ -6,7 +6,7 @@ import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptVie
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
 import { OtherSpeakerName } from './OtherSpeakerName';
 import { MeetingAudioPlayer } from './MeetingAudioPlayer';
-import { SpeakerNameEditor } from './SpeakerNameEditor';
+import { SpeakerNameEditor, isCaptionOnlyLabel } from './SpeakerNameEditor';
 import { SpeakerAccuracy } from './SpeakerAccuracy';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -213,7 +213,7 @@ export function TranscriptPanel({
         {meetingId && !isRecording && pendingGuesses.length > 0 && (
           <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-blue-50 px-3 py-2 text-sm text-blue-900">
             <span>
-              {`Suggested names: ${pendingGuesses.map(([label, name]) => `${name} (${label})`).join(', ')}.`}
+              {`Suggested names: ${pendingGuesses.map(([label, name]) => isCaptionOnlyLabel(label) ? label : `${name} (${label})`).join(', ')}.`}
             </span>
             <Button size="sm" disabled={confirming} onClick={() => void confirmGuesses()}>
               {pendingGuesses.length === 1 ? 'Confirm name' : 'Confirm names'}
@@ -262,7 +262,11 @@ export function TranscriptPanel({
             else await onRefetchTranscripts?.();
             setNamesSaved(n => n + 1);
           }}
-          onGuessDismissed={label => setSpeakerGuesses(({ [label]: _, ...rest }) => rest)}
+          onGuessDismissed={async label => {
+            setSpeakerGuesses(({ [label]: _, ...rest }) => rest);
+            // Its lines lost the label too.
+            if (isCaptionOnlyLabel(label)) await onRefetchTranscripts?.();
+          }}
           onMarkedAsMe={async () => {
             await onRefetchTranscripts?.();
             setNamesSaved(n => n + 1);

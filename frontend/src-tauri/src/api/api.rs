@@ -1,4 +1,5 @@
 use log::{debug as log_debug, error as log_error, info as log_info, warn as log_warn};
+use crate::diarization::caption_names::{caption_only_labels, caption_only_speaker, dismiss_caption_speaker};
 use crate::utils::url_origin_for_log;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1402,6 +1403,8 @@ pub async fn get_speaker_accuracy(
         .into_iter()
         .map(|(meeting_id, speaker_label, speaker_name, duration)| {
             let speaker_guess = speaker_label.as_ref().and_then(|l| guesses[&meeting_id].get(l).cloned());
+            // A caption-only label is no voice the app told apart.
+            let speaker_label = speaker_label.filter(|l| caption_only_speaker(l).is_none());
             crate::diarization::accuracy::ScoredLine { meeting_id, speaker_label, speaker_name, duration, speaker_guess }
         })
         .collect();
@@ -1424,8 +1427,20 @@ pub(crate) enum GuessUse {
 }
 
 async fn meeting_speaker_guesses(pool: &sqlx::SqlitePool, meeting_id: &str, use_: GuessUse) -> HashMap<String, String> {
-    let Some(folder) = meeting_folder(pool, meeting_id).await else { return HashMap::new() };
-    folder_speaker_guesses(&folder, use_)
+    let mut guesses = match meeting_folder(pool, meeting_id).await {
+        Some(folder) => folder_speaker_guesses(&folder, use_),
+        None => HashMap::new(),
+    };
+    if use_ == GuessUse::Shown {
+        match caption_only_labels(pool, &[meeting_id]).await {
+            Ok(labels) => guesses.extend(labels.into_iter().filter_map(|(_, label)| {
+                let speaker = caption_only_speaker(&label)?.to_string();
+                Some((label, speaker))
+            })),
+            Err(e) => log_warn!("Caption speakers not read: {}", e),
+        }
+    }
+    guesses
 }
 
 pub(crate) fn folder_speaker_guesses(folder: &std::path::Path, use_: GuessUse) -> HashMap<String, String> {
@@ -1521,6 +1536,10 @@ pub async fn dismiss_speaker_guess(
     let folder = meeting_folder(state.db_manager.pool(), &meeting_id)
         .await
         .ok_or("This meeting has no recording folder")?;
+    if let Some(speaker) = caption_only_speaker(&speaker_label) {
+        let pool = state.db_manager.pool();
+        return dismiss_caption_speaker(pool, &meeting_id, &folder, &speaker_label, speaker).await;
+    }
     let mut voices = read_voiceprints(&folder).map_err(|e| format!("Voices not read: {}", e))?;
     let voice = voices
         .iter_mut()
