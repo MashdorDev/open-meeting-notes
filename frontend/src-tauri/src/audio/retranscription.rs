@@ -183,13 +183,12 @@ pub async fn start_retranscription<R: Runtime>(
     match &result {
         Ok(res) => {
             if let Some(state) = app.try_state::<AppState>() {
-                // One after the other: both rewrite speakers.json.
+                // One after the other: both rewrite speakers.json. The captions
+                // label lines too, so they come before the page reloads them.
                 let (app, pool, meeting_id) = (app.clone(), state.db_manager.pool().clone(), res.meeting_id.clone());
-                tauri::async_runtime::spawn(async move {
-                    crate::diarization::caption_names::name_voices_from_captions(app.clone(), pool.clone(), meeting_id.clone())
-                        .await;
-                    crate::summary::speaker_names::identify_other_speakers(app, pool, meeting_id).await;
-                });
+                crate::diarization::caption_names::name_voices_from_captions(app.clone(), pool.clone(), meeting_id.clone())
+                    .await;
+                tauri::async_runtime::spawn(crate::summary::speaker_names::identify_other_speakers(app, pool, meeting_id));
             }
             let _ = app.emit(
                 "retranscription-complete",

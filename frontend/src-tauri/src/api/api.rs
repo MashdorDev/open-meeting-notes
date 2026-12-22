@@ -1133,18 +1133,14 @@ pub async fn api_save_transcript<R: Runtime>(
                 "Successfully saved transcript and created meeting with id: {}",
                 meeting_id
             );
-            // Caption names first (no model, and they rewrite speakers.json
-            // like the heard names do), then the title, then heard names:
-            // both use the summary model, which the built-in AI runs one
-            // request at a time.
+            // Caption names before the page loads the lines, since they label
+            // some (no model, so this is quick). Then the title and the heard
+            // names: both use the summary model, which the built-in AI runs
+            // one request at a time.
+            crate::diarization::caption_names::name_voices_from_captions(app.clone(), pool.clone(), meeting_id.clone())
+                .await;
             let (app_bg, pool_bg, meeting_bg) = (app.clone(), pool.clone(), meeting_id.clone());
             tauri::async_runtime::spawn(async move {
-                crate::diarization::caption_names::name_voices_from_captions(
-                    app_bg.clone(),
-                    pool_bg.clone(),
-                    meeting_bg.clone(),
-                )
-                .await;
                 crate::summary::title::generate_meeting_title(
                     app_bg.clone(),
                     pool_bg.clone(),
