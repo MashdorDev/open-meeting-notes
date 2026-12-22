@@ -1,6 +1,6 @@
 [package]
 name = "open-meeting-notes"
-version = "0.5.1"
+version = "0.5.2"
 description = "A Tauri App for meeting minutes"
 authors = ["Sujith S"]
 license = "MIT"
