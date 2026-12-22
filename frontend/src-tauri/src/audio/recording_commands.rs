@@ -158,9 +158,9 @@ static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<crate::diarization::FinishedS
 // Listener ID for proper cleanup - prevents microphone from staying active after recording stops
 static TRANSCRIPT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
 
-const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
+pub(crate) const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
     "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
-const TRANSCRIPTION_RUNTIME_USER_MESSAGE: &str = "Speech recognition could not initialize. Restart Open Meeting Notes. If the problem continues, repair or reinstall the app.";
+pub(crate) const TRANSCRIPTION_RUNTIME_USER_MESSAGE: &str = "Speech recognition could not initialize. Restart Open Meeting Notes. If the problem continues, repair or reinstall the app.";
 
 // ============================================================================
 // PUBLIC TYPES

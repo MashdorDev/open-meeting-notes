@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { recordingService } from '@/services/recordingService';
 import { toast } from 'sonner';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
 
@@ -84,6 +85,18 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     }));
   }, [state.status, state.isRecording, state.isPaused]);
 
+  // A start from the call prompt (call_hud.rs) waits until this window has
+  // saved the last recording and left it.
+  const saving = [
+    RecordingStatus.STOPPING,
+    RecordingStatus.PROCESSING_TRANSCRIPTS,
+    RecordingStatus.SAVING,
+    RecordingStatus.COMPLETED,
+  ].includes(state.status);
+  useEffect(() => {
+    invoke('set_saving_recording', { saving }).catch(console.error);
+  }, [saving]);
+
   /**
    * Sync recording state with backend
    * Called on mount (fixes refresh desync) and periodically while recording
@@ -161,6 +174,14 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
             : { ...prev, status: RecordingStatus.STARTING, statusMessage: 'Starting recording...' });
         });
         unsubscribers.push(unlistenStarting);
+
+        // A start from the call prompt failed; the prompt shows the reason.
+        const unlistenStartFailed = await listen('recording-start-failed', () => {
+          setState(prev => prev.status === RecordingStatus.STARTING
+            ? { ...prev, status: RecordingStatus.IDLE, statusMessage: undefined }
+            : prev);
+        });
+        unsubscribers.push(unlistenStartFailed);
 
         const unlistenShutdown = await listen<{ stage: string }>('recording-shutdown-progress', ({ payload }) => {
           if (payload.stage !== 'stopping_audio') return;

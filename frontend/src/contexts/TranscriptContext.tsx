@@ -117,6 +117,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
         // Listen for recording-started event
         unlistenRecordingStarted = await recordingService.onRecordingStarted(async () => {
+          // The call prompt starts recordings without the home page, which
+          // clears the last meeting's text itself.
+          clearTranscripts();
           try {
             // Generate unique meeting ID
             const meetingId = `meeting-${Date.now()}`;
