@@ -4,7 +4,7 @@
 //! live text and word times are kept in `live_text` and `live_words` so they
 //! can be restored. Any failure leaves the live text as it was.
 
-use super::decoder::decode_audio_file;
+use super::decoder::decode_to_whisper_format;
 use super::retranscription::{
     find_audio_file, split_long_segments, RetranscriptionGuard,
     VAD_REDEMPTION_TIME_MS,
@@ -222,7 +222,7 @@ async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path, fixes: &[WordFi
 
     stop_if_needed().await?;
     let samples = tokio::task::spawn_blocking(move || -> Result<Vec<f32>> {
-        Ok(decode_audio_file(&audio_path)?.to_whisper_format())
+        decode_to_whisper_format(&audio_path)
     })
     .await
     .map_err(|e| anyhow!("decode task panicked: {}", e))??;
