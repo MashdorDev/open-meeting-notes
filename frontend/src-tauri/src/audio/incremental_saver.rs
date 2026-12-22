@@ -1,4 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use anyhow::{Result, anyhow};
 use log::{info, warn, error};
 use super::encode::encode_single_audio;
@@ -14,6 +17,36 @@ struct AudioData {
     // sample_rate: u32,
 }
 
+/// A dead network share can hang a write for minutes; past this it counts as
+/// lost. Long enough for a busy machine to encode a part.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Failed writes in a row before the folder counts as lost.
+const MAX_FAILURES: u32 = 2;
+const SAMPLE_RATE: u32 = 48000;
+/// In .checkpoints of a recording that changed folders: the parts left in the first one.
+const EARLIER_PARTS_FILE: &str = "earlier_parts.json";
+
+#[derive(Serialize, Deserialize)]
+struct EarlierPart {
+    path: PathBuf,
+    samples: usize,
+}
+
+/// Runs a file operation off the async threads and stops waiting for it after `limit`.
+pub(super) async fn timed<T: Send + 'static>(
+    limit: Duration,
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(operation)).await {
+        Ok(done) => done?,
+        Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+    }
+}
+
+pub(super) fn timed_out(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+}
+
 /// Incremental audio saver that writes checkpoints every 30 seconds
 /// to minimize memory usage and enable crash recovery
 pub struct IncrementalAudioSaver {
@@ -23,6 +56,10 @@ pub struct IncrementalAudioSaver {
     checkpoints_dir: PathBuf,
     meeting_folder: PathBuf,
     sample_rate: u32,
+    part_samples: Vec<usize>,
+    next_write_samples: usize,
+    failures: u32,
+    attempts: u32,
 }
 
 impl IncrementalAudioSaver {
@@ -46,19 +83,28 @@ impl IncrementalAudioSaver {
             checkpoints_dir,
             meeting_folder,
             sample_rate,
+            part_samples: Vec::new(),
+            next_write_samples: sample_rate as usize * 30,
+            failures: 0,
+            attempts: 0,
         })
     }
 
     /// Add an audio chunk to the buffer
     /// Automatically saves a checkpoint when buffer reaches 30 seconds
-    pub fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
+    pub async fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
         let audio_data = AudioData {
             data: chunk.data,
             // sample_rate: chunk.sample_rate,
         };
 
         self.checkpoint_buffer.push(audio_data);
+        self.write_if_due().await
+    }
 
+    /// Saves a checkpoint when 30 seconds are waiting. After a failed write the
+    /// audio stays in the buffer and goes into the next try.
+    pub(super) async fn write_if_due(&mut self) -> Result<()> {
         // Calculate total samples in buffer
         let total_samples: usize = self.checkpoint_buffer
             .iter()
@@ -66,16 +112,39 @@ impl IncrementalAudioSaver {
             .sum();
 
         // Save checkpoint when buffer reaches threshold (30 seconds)
-        if total_samples >= self.checkpoint_interval_samples {
-            self.save_checkpoint()?;
+        if total_samples >= self.next_write_samples {
+            if let Err(e) = self.save_checkpoint().await {
+                let wait = if self.folder_lost() { 30 } else { 5 };
+                self.next_write_samples = total_samples + self.sample_rate as usize * wait;
+                return Err(e);
+            }
             self.checkpoint_buffer.clear();
+            self.next_write_samples = self.checkpoint_interval_samples;
         }
 
         Ok(())
     }
 
+    pub(super) fn folder_lost(&self) -> bool {
+        self.failures >= MAX_FAILURES
+    }
+
+    /// Goes on in another meeting folder, noting where the parts so far are.
+    pub(super) fn move_to(&mut self, meeting_folder: PathBuf) -> Result<()> {
+        let checkpoints_dir = meeting_folder.join(".checkpoints");
+        let parts: Vec<EarlierPart> = self.part_samples.iter().enumerate()
+            .map(|(i, &samples)| EarlierPart { path: self.checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i)), samples })
+            .collect();
+        std::fs::write(checkpoints_dir.join(EARLIER_PARTS_FILE), serde_json::to_vec(&parts)?)?;
+        self.checkpoints_dir = checkpoints_dir;
+        self.meeting_folder = meeting_folder;
+        self.failures = 0;
+        self.next_write_samples = self.checkpoint_interval_samples;
+        Ok(())
+    }
+
     /// Save current buffer as a checkpoint file
-    fn save_checkpoint(&mut self) -> Result<()> {
+    async fn save_checkpoint(&mut self) -> Result<()> {
         // Concatenate all chunks in buffer
         let audio_data: Vec<f32> = self.checkpoint_buffer
             .iter()
@@ -93,20 +162,35 @@ impl IncrementalAudioSaver {
             .join(format!("audio_chunk_{:03}.mp4", self.checkpoint_count));
 
         // Encode and save checkpoint
-        encode_single_audio(
-            bytemuck::cast_slice(&audio_data),
-            self.sample_rate,
-            1,  // mono
-            &checkpoint_path
-        )?;
+        let samples = audio_data.len();
+        let sample_rate = self.sample_rate;
+        let limit = WRITE_TIMEOUT + Duration::from_secs(samples as u64 / (sample_rate as u64 * 10));
+        // Each try has its own file, so one given up on cannot disturb the next,
+        // and a part has its name only once it is complete.
+        self.attempts += 1;
+        let attempt_path = self.checkpoints_dir.join(format!("attempt_{}.tmp", self.attempts));
+        let given_up = Arc::new(AtomicBool::new(false));
+        let stop = given_up.clone();
+        let written = timed(limit, move || {
+            encode_single_audio(bytemuck::cast_slice(&audio_data), sample_rate, 1, &attempt_path)?;
+            anyhow::ensure!(!stop.load(Ordering::SeqCst), "finished too late");
+            Ok(std::fs::rename(&attempt_path, &checkpoint_path)?)
+        }).await;
+        if let Err(e) = written {
+            given_up.store(true, Ordering::SeqCst);
+            self.failures = if timed_out(&e) { MAX_FAILURES } else { self.failures + 1 };
+            return Err(e);
+        }
 
-        let duration_seconds = audio_data.len() as f32 / self.sample_rate as f32;
+        let duration_seconds = samples as f32 / self.sample_rate as f32;
+        self.failures = 0;
+        self.part_samples.push(samples);
         self.checkpoint_count += 1;
 
         info!("Saved checkpoint {}: {:.2}s of audio ({} samples)",
               self.checkpoint_count,
               duration_seconds,
-              audio_data.len());
+              samples);
 
         Ok(())
     }
@@ -120,13 +204,20 @@ impl IncrementalAudioSaver {
         // Save final buffer if not empty
         if !self.checkpoint_buffer.is_empty() {
             info!("Saving final checkpoint with remaining {} chunks", self.checkpoint_buffer.len());
-            self.save_checkpoint()?;
+            while let Err(e) = self.save_checkpoint().await {
+                warn!("Failed to save the final checkpoint: {}", e);
+                if self.folder_lost() {
+                    return Err(e);
+                }
+            }
             self.checkpoint_buffer.clear();
         }
 
         if self.checkpoint_count == 0 {
             return Err(anyhow!("No audio checkpoints to merge - recording may have failed"));
         }
+
+        restore_earlier_parts(&self.checkpoints_dir).await?;
 
         // Merge all checkpoints using FFmpeg concat
         let final_audio_path = self.meeting_folder.join("audio.mp4");
@@ -224,6 +315,41 @@ impl IncrementalAudioSaver {
     }
 }
 
+/// Puts the parts listed in EARLIER_PARTS_FILE next to the later ones, under
+/// the names the merge expects. A part that cannot be read becomes silence of
+/// the same length, so transcript times still match.
+async fn restore_earlier_parts(checkpoints_dir: &Path) -> Result<()> {
+    let parts: Vec<EarlierPart> = match std::fs::read(checkpoints_dir.join(EARLIER_PARTS_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut answering = true;
+    let mut missing = 0;
+    for EarlierPart { path, samples } in parts {
+        let target = checkpoints_dir.join(path.file_name().unwrap_or_default());
+        if answering {
+            let (copy_to, part) = (checkpoints_dir.join("earlier_part.tmp"), target.clone());
+            match timed(WRITE_TIMEOUT, move || {
+                std::fs::copy(&path, &copy_to)?;
+                Ok(std::fs::rename(&copy_to, &part)?)
+            }).await {
+                Ok(()) => continue,
+                Err(e) => {
+                    warn!("Cannot read an earlier part of the recording: {}", e);
+                    answering = !timed_out(&e);
+                }
+            }
+        }
+        missing += 1;
+        encode_single_audio(bytemuck::cast_slice(&vec![0f32; samples]), SAMPLE_RATE, 1, &target)?;
+    }
+    if missing > 0 {
+        warn!("{} earlier parts of the recording are missing and are silent in the audio", missing);
+    }
+    Ok(())
+}
+
 /// Audio recovery status for transcript recovery feature
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioRecoveryStatus {
@@ -310,6 +436,12 @@ pub async fn recover_audio_from_checkpoints(
             audio_file_path: None,
             message: "No audio checkpoints found".to_string(),
         });
+    }
+
+    if !live {
+        if let Err(e) = restore_earlier_parts(&checkpoints_dir).await {
+            warn!("Failed to restore the parts from before the folder change: {}", e);
+        }
     }
 
     // Scan for checkpoint files
@@ -497,7 +629,7 @@ mod tests {
                 chunk_id: i as u64,
                 device_type: DeviceType::Microphone,
             };
-            saver.add_chunk(chunk).unwrap();
+            saver.add_chunk(chunk).await.unwrap();
         }
 
         // Verify 2 checkpoints created

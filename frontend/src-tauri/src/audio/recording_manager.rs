@@ -575,6 +575,11 @@ impl RecordingManager {
         self.recording_saver.set_save_folder(folder);
     }
 
+    /// Makes sure the meeting folder can be written to, or moves the recording
+    pub async fn secure_folder(&mut self) {
+        self.recording_saver.secure_folder().await;
+    }
+
     /// Add a structured transcript segment to be saved later
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);
@@ -621,7 +626,7 @@ impl RecordingManager {
     /// Get the meeting folder path (if available)
     /// Returns None if no meeting name was set or folder structure not initialized
     pub fn get_meeting_folder(&self) -> Option<std::path::PathBuf> {
-        self.recording_saver.get_meeting_folder().map(|p| p.clone())
+        self.recording_saver.get_meeting_folder()
     }
 
     /// Take ownership of the device event receiver for use by a background processor.

@@ -7,10 +7,11 @@ use tokio::sync::mpsc;
 use serde::{Serialize, Deserialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::recording_state::AudioChunk;
 use super::audio_processing::create_meeting_folder;
-use super::incremental_saver::IncrementalAudioSaver;
+use super::incremental_saver::{timed, timed_out, IncrementalAudioSaver};
 
 /// Structured transcript segment for JSON export
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +114,16 @@ fn write_segments_json(folder: &Path, segments: &[TranscriptSegment]) -> Result<
     Ok(())
 }
 
+fn append_lines(path: &Path, segments: &[TranscriptSegment]) -> Result<()> {
+    let mut lines = String::new();
+    for segment in segments {
+        lines.push_str(&serde_json::to_string(segment)?);
+        lines.push('\n');
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(lines.as_bytes())?;
+    Ok(())
+}
+
 /// Meeting metadata structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingMetadata {
@@ -136,12 +147,17 @@ pub struct DeviceInfo {
 }
 
 /// New recording saver using incremental saving strategy
+#[derive(Clone)]
 pub struct RecordingSaver {
     incremental_saver: Option<Arc<AsyncMutex<IncrementalAudioSaver>>>,
-    meeting_folder: Option<PathBuf>,
+    /// Changes when the recording has to go on in another folder.
+    meeting_folder: Arc<Mutex<Option<PathBuf>>>,
     meeting_name: Option<String>,
     save_folder: Option<PathBuf>,
-    metadata: Option<MeetingMetadata>,
+    /// Where a recording goes on when its own folder is lost.
+    fallback_folder: PathBuf,
+    metadata: Arc<Mutex<Option<MeetingMetadata>>>,
+    writer: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     is_saving: Arc<Mutex<bool>>,
 }
@@ -150,10 +166,12 @@ impl RecordingSaver {
     pub fn new() -> Self {
         Self {
             incremental_saver: None,
-            meeting_folder: None,
+            meeting_folder: Arc::new(Mutex::new(None)),
             meeting_name: None,
             save_folder: None,
-            metadata: None,
+            fallback_folder: super::recording_preferences::get_default_recordings_folder(),
+            metadata: Arc::new(Mutex::new(None)),
+            writer: Arc::new(Mutex::new(None)),
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
         }
@@ -171,14 +189,13 @@ impl RecordingSaver {
 
     /// Set device information in metadata
     pub fn set_device_info(&mut self, mic_name: Option<String>, sys_name: Option<String>) {
-        if let Some(ref mut metadata) = self.metadata {
+        if let Some(metadata) = self.metadata.lock().unwrap().as_mut() {
             metadata.devices.microphone = mic_name;
             metadata.devices.system_audio = sys_name;
 
             // Write updated metadata to disk if folder exists
-            if let Some(folder) = &self.meeting_folder {
-                let metadata_clone = metadata.clone();
-                if let Err(_) = self.write_metadata(folder, &metadata_clone) {
+            if let Some(folder) = self.get_meeting_folder() {
+                if self.write_metadata(&folder, metadata).is_err() {
                     warn!("Failed to update metadata with device info");
                 }
             }
@@ -204,16 +221,78 @@ impl RecordingSaver {
             error!("Failed to lock transcript segments for adding segment {}", segment.id);
         }
 
-        if let Some(folder) = &self.meeting_folder {
-            let appended = serde_json::to_string(&segment).map_err(anyhow::Error::from).and_then(|mut line| {
-                line.push('\n');
-                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(folder.join(JOURNAL_FILE))?;
-                file.write_all(line.as_bytes())?;
-                Ok(())
-            });
-            if let Err(e) = appended {
+        if let Some(folder) = self.get_meeting_folder() {
+            if let Err(e) = append_lines(&folder.join(JOURNAL_FILE), &[segment]) {
                 warn!("Failed to append to the transcript journal: {}", e);
             }
+        }
+    }
+
+    /// Goes on in a new meeting folder under the default recordings folder.
+    /// The caller holds the audio saver, so no part is written meanwhile.
+    fn move_to_fallback(&self, audio: Option<&mut IncrementalAudioSaver>) -> Result<()> {
+        let old = self.get_meeting_folder().ok_or_else(|| anyhow::anyhow!("no meeting folder"))?;
+        anyhow::ensure!(old.parent() != Some(self.fallback_folder.as_path()), "already in the default folder");
+        let name = self.meeting_name.as_deref().unwrap_or("Meeting");
+        let new = create_meeting_folder(&self.fallback_folder, name, audio.is_some())?;
+        if let Some(metadata) = self.metadata.lock().unwrap().as_ref() {
+            self.write_metadata(&new, metadata)?;
+        }
+        append_lines(&new.join(JOURNAL_FILE), &self.get_transcript_segments())?;
+        if let Some(audio) = audio {
+            audio.move_to(new.clone())?;
+        }
+        *self.meeting_folder.lock().unwrap() = Some(new);
+        warn!("The meeting folder is lost, the recording goes on in the default recordings folder");
+        Ok(())
+    }
+
+    /// Audio that cannot be written stays in memory. Once the folder counts as
+    /// lost, the recording goes on in the default one.
+    async fn save_chunk(&self, audio: &mut IncrementalAudioSaver, chunk: AudioChunk) {
+        let Err(e) = audio.add_chunk(chunk).await else { return };
+        error!("Failed to save audio, keeping it in memory: {}", e);
+        if !audio.folder_lost() {
+            return;
+        }
+        let saved = match self.move_to_fallback(Some(&mut *audio)) {
+            Ok(()) => audio.write_if_due().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = saved {
+            error!("Failed to save audio in the default folder: {}", e);
+        }
+    }
+
+    /// Called at stop, before anything is written to the meeting folder: waits
+    /// for the audio still queued, then moves if the folder cannot be written to.
+    pub async fn secure_folder(&self) {
+        let writer = self.writer.lock().unwrap().take();
+        if let Some(writer) = writer {
+            if tokio::time::timeout(Duration::from_secs(60), writer).await.is_err() {
+                error!("The audio writer did not finish in time");
+            }
+        }
+        let Some(folder) = self.get_meeting_folder() else { return };
+        for _ in 0..2 {
+            let (saver, folder) = (self.clone(), folder.clone());
+            let written = timed(Duration::from_secs(5), move || match saver.metadata.lock().unwrap().clone() {
+                Some(metadata) => saver.write_metadata(&folder, &metadata),
+                None => Ok(()),
+            }).await;
+            let Err(e) = written else { return };
+            warn!("Cannot write to the meeting folder: {}", e);
+            if timed_out(&e) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let mut audio = match &self.incremental_saver {
+            Some(audio) => Some(audio.lock().await),
+            None => None,
+        };
+        if let Err(e) = self.move_to_fallback(audio.as_deref_mut()) {
+            error!("Cannot move the recording to another folder: {}", e);
         }
     }
 
@@ -304,8 +383,9 @@ impl RecordingSaver {
         let is_saving_clone = self.is_saving.clone();
         let incremental_saver_arc = self.incremental_saver.clone();
         let save_audio = auto_save;
+        let this = self.clone();
 
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             info!("Recording saver accumulation task started (save_audio: {})", save_audio);
 
             while let Some(chunk) = receiver.recv().await {
@@ -325,9 +405,7 @@ impl RecordingSaver {
                     // Add chunk to incremental saver
                     if let Some(saver_arc) = &incremental_saver_arc {
                         let mut saver_guard = saver_arc.lock().await;
-                        if saver_guard.add_chunk(chunk).is_err() {
-                            error!("Failed to add chunk to incremental saver");
-                        }
+                        this.save_chunk(&mut saver_guard, chunk).await;
                     } else {
                         error!("Incremental saver not available while accumulating");
                     }
@@ -339,6 +417,7 @@ impl RecordingSaver {
 
             info!("Recording saver accumulation task ended");
         });
+        *self.writer.lock().unwrap() = Some(writer);
 
         // Set saving flag
         if let Ok(mut is_saving) = self.is_saving.lock() {
@@ -388,8 +467,8 @@ impl RecordingSaver {
         // Write initial metadata.json
         self.write_metadata(&meeting_folder, &metadata)?;
 
-        self.meeting_folder = Some(meeting_folder);
-        self.metadata = Some(metadata);
+        *self.meeting_folder.lock().unwrap() = Some(meeting_folder);
+        *self.metadata.lock().unwrap() = Some(metadata);
 
         Ok(())
     }
@@ -408,8 +487,8 @@ impl RecordingSaver {
 
     /// Writes transcripts.json now, for a stop that fails before the final save.
     pub fn save_transcripts(&self) {
-        if let Some(folder) = &self.meeting_folder {
-            if let Err(e) = self.write_transcripts_json(folder) {
+        if let Some(folder) = self.get_meeting_folder() {
+            if let Err(e) = self.write_transcripts_json(&folder) {
                 error!("Failed to write transcripts: {}", e);
             }
         }
@@ -452,6 +531,7 @@ impl RecordingSaver {
         recording_duration: Option<f64>
     ) -> Result<Option<String>, String> {
         info!("Stopping recording saver");
+        self.secure_folder().await;
 
         // Stop accumulation
         if let Ok(mut is_saving) = self.is_saving.lock() {
@@ -462,8 +542,8 @@ impl RecordingSaver {
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
         // Before the audio: with audio saving off this is the only save.
-        if let Some(folder) = &self.meeting_folder {
-            if let Err(e) = self.write_transcripts_json(folder) {
+        if let Some(folder) = self.get_meeting_folder() {
+            if let Err(e) = self.write_transcripts_json(&folder) {
                 error!("Failed to write final transcripts: {}", e);
                 return Err(format!("Failed to save transcripts: {}", e));
             }
@@ -480,7 +560,15 @@ impl RecordingSaver {
         // Finalize incremental saver (merge checkpoints into final audio.mp4)
         let final_audio_path = if let Some(saver_arc) = &self.incremental_saver {
             let mut saver = saver_arc.lock().await;
-            match saver.finalize().await {
+            let mut merged = saver.finalize().await;
+            if merged.is_err() && saver.folder_lost() {
+                match self.move_to_fallback(Some(&mut *saver)) {
+                    Ok(()) => self.save_transcripts(),
+                    Err(e) => warn!("Trying the same folder once more: {}", e),
+                }
+                merged = saver.finalize().await;
+            }
+            match merged {
                 Ok(path) => {
                     info!("Successfully finalized audio");
                     path
@@ -496,7 +584,7 @@ impl RecordingSaver {
         };
 
         // Update metadata to completed status with actual recording duration
-        if let (Some(folder), Some(mut metadata)) = (&self.meeting_folder, self.metadata.clone()) {
+        if let (Some(folder), Some(mut metadata)) = (self.get_meeting_folder(), self.metadata.lock().unwrap().clone()) {
             metadata.status = "completed".to_string();
             metadata.completed_at = Some(chrono::Utc::now().to_rfc3339());
 
@@ -510,7 +598,7 @@ impl RecordingSaver {
                 }
             });
 
-            if let Err(e) = self.write_metadata(folder, &metadata) {
+            if let Err(e) = self.write_metadata(&folder, &metadata) {
                 error!("Failed to update metadata to completed");
                 return Err(format!("Failed to update metadata: {}", e));
             }
@@ -521,10 +609,10 @@ impl RecordingSaver {
         // Emit save event with audio and transcript paths
         let save_event = serde_json::json!({
             "audio_file": final_audio_path.to_string_lossy(),
-            "transcript_file": self.meeting_folder.as_ref()
+            "transcript_file": self.get_meeting_folder()
                 .map(|f| f.join("transcripts.json").to_string_lossy().to_string()),
             "meeting_name": self.meeting_name,
-            "meeting_folder": self.meeting_folder.as_ref()
+            "meeting_folder": self.get_meeting_folder()
                 .map(|f| f.to_string_lossy().to_string())
         });
 
@@ -541,8 +629,8 @@ impl RecordingSaver {
     }
 
     /// Get the meeting folder path (for passing to backend)
-    pub fn get_meeting_folder(&self) -> Option<&PathBuf> {
-        self.meeting_folder.as_ref()
+    pub fn get_meeting_folder(&self) -> Option<PathBuf> {
+        self.meeting_folder.lock().unwrap().clone()
     }
 
     /// Get accumulated transcript segments (for reload sync)
@@ -624,8 +712,8 @@ mod journal_tests {
     #[test]
     fn a_crash_rebuilds_the_transcript_from_the_journal() {
         let dir = tempfile::tempdir().unwrap();
-        let mut saver = RecordingSaver::new();
-        saver.meeting_folder = Some(dir.path().to_path_buf());
+        let saver = RecordingSaver::new();
+        *saver.meeting_folder.lock().unwrap() = Some(dir.path().to_path_buf());
         saver.add_transcript_segment(line(1, "hello", Some("Speaker 2")));
         saver.add_transcript_segment(line(2, "draft", Some("Speaker 3")));
         saver.add_transcript_segment(line(2, "final", Some("Speaker 3")));
@@ -659,11 +747,106 @@ mod journal_tests {
     #[test]
     fn the_final_save_replaces_the_journal() {
         let dir = tempfile::tempdir().unwrap();
-        let mut saver = RecordingSaver::new();
-        saver.meeting_folder = Some(dir.path().to_path_buf());
+        let saver = RecordingSaver::new();
+        *saver.meeting_folder.lock().unwrap() = Some(dir.path().to_path_buf());
         saver.add_transcript_segment(line(1, "hello", None));
         saver.write_transcripts_json(dir.path()).unwrap();
         assert_eq!(saved(dir.path()).len(), 1);
         assert!(!dir.path().join(JOURNAL_FILE).exists());
+    }
+}
+
+#[cfg(test)]
+mod lost_folder_tests {
+    use super::*;
+    use crate::audio::ffmpeg::find_ffmpeg_path;
+    use crate::audio::recording_state::DeviceType;
+
+    fn tone(seconds: usize) -> AudioChunk {
+        let data = (0..48000 * seconds).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        AudioChunk { data, sample_rate: 48000, timestamp: 0.0, chunk_id: 0, device_type: DeviceType::Microphone }
+    }
+
+    /// Records in "drive", with "default" to fall back on. A number is one
+    /// chunk of that many seconds, "-" takes the drive away, "+" brings it
+    /// back.
+    async fn record(dir: &Path, steps: &[&str]) -> RecordingSaver {
+        let mut saver = RecordingSaver::new();
+        saver.set_meeting_name(Some("Team standup".to_string()));
+        saver.set_save_folder(dir.join("drive"));
+        saver.fallback_folder = dir.join("default");
+        saver.initialize_meeting_folder("Team standup", true).unwrap();
+        let audio = saver.incremental_saver.clone().unwrap();
+        for step in steps {
+            match *step {
+                "-" => std::fs::rename(dir.join("drive"), dir.join("gone")).unwrap(),
+                "+" => std::fs::rename(dir.join("gone"), dir.join("drive")).unwrap(),
+                "stop" => saver.secure_folder().await,
+                seconds => saver.save_chunk(&mut *audio.lock().await, tone(seconds.parse().unwrap())).await,
+            }
+        }
+        saver
+    }
+
+    /// Merges the audio and returns which seconds of it have sound.
+    async fn finish(saver: &RecordingSaver) -> Vec<bool> {
+        let file = saver.incremental_saver.as_ref().unwrap().lock().await.finalize().await.unwrap();
+        assert_eq!(file.parent().map(Path::to_path_buf), saver.get_meeting_folder());
+        seconds_with_sound(&file)
+    }
+
+    fn seconds_with_sound(file: &Path) -> Vec<bool> {
+        let decoded = std::process::Command::new(find_ffmpeg_path().unwrap())
+            .args(["-v", "error", "-i"]).arg(file).args(["-ac", "1", "-f", "f32le", "-"]).output().unwrap();
+        assert!(decoded.status.success());
+        let samples: Vec<f32> = decoded.stdout.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        samples.chunks_exact(48000).map(|s| s[12000..36000].iter().any(|v| v.abs() > 0.1)).collect()
+    }
+
+    #[tokio::test]
+    async fn one_failed_write_does_not_move_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let saver = record(dir.path(), &["30", "-", "30", "+", "5", "10", "stop"]).await;
+        assert_eq!(finish(&saver).await, vec![true; 75]);
+        assert!(!dir.path().join("default").exists());
+    }
+
+    #[tokio::test]
+    async fn a_drive_gone_for_good_leaves_silence_for_its_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let saver = record(dir.path(), &["30", "30", "-", "30", "5", "30", "10", "stop"]).await;
+        assert_eq!(finish(&saver).await, [vec![false; 60], vec![true; 75]].concat());
+        assert_eq!(std::fs::read_dir(dir.path().join("default")).unwrap().count(), 1, "moved once");
+        let old = std::fs::read_dir(dir.path().join("gone")).unwrap().next().unwrap().unwrap().path();
+        assert!(old.join(".checkpoints/audio_chunk_001.mp4").exists(), "unmerged parts are kept");
+    }
+
+    #[tokio::test]
+    async fn a_drive_back_at_stop_gives_its_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let saver = record(dir.path(), &["30", "30", "-", "30", "5", "+", "10", "stop"]).await;
+        assert_eq!(finish(&saver).await, vec![true; 105]);
+    }
+
+    #[tokio::test]
+    async fn a_drive_lost_just_before_the_stop_moves_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let saver = record(dir.path(), &["30", "10", "-", "stop"]).await;
+        assert_eq!(finish(&saver).await, [vec![false; 30], vec![true; 10]].concat());
+        assert!(saver.get_meeting_folder().unwrap().starts_with(dir.path().join("default")));
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_the_move_recovers_and_a_missing_part_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let saver = record(dir.path(), &["30", "30", "-", "30", "5"]).await;
+        std::fs::rename(dir.path().join("gone"), dir.path().join("drive")).unwrap();
+        let old = std::fs::read_dir(dir.path().join("drive")).unwrap().next().unwrap().unwrap().path();
+        std::fs::remove_file(old.join(".checkpoints/audio_chunk_001.mp4")).unwrap();
+
+        let folder = saver.get_meeting_folder().unwrap();
+        let recovered = crate::audio::incremental_saver::recover_audio_from_checkpoints(folder.to_string_lossy().into_owned(), 48000).await.unwrap();
+        assert_eq!(recovered.status, "success");
+        assert_eq!(seconds_with_sound(&folder.join("audio.mp4")), [vec![true; 30], vec![false; 30], vec![true; 35]].concat());
     }
 }

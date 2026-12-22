@@ -941,6 +941,7 @@ async fn stop_recording_for_session<R: Runtime>(
         // Use FORCE FLUSH to immediately process all accumulated audio - eliminates 30s delay!
         info!("🚀 Using FORCE FLUSH to eliminate pipeline accumulation delays");
         let result = manager.stop_streams_and_force_flush().await;
+        manager.secure_folder().await;
         // Store manager back for later cleanup
         let manager_for_cleanup = Some(manager);
         (result, manager_for_cleanup)
@@ -1273,8 +1274,6 @@ async fn stop_recording_for_session<R: Runtime>(
     let (meeting_folder, meeting_name) = if let Some(mut manager) = manager_for_cleanup {
         info!("🧹 Performing final cleanup and saving recording data");
 
-        // Extract meeting info BEFORE async operations
-        let meeting_folder = manager.get_meeting_folder();
         let meeting_name = manager.get_meeting_name();
         let (kept, folds) = crate::diarization::voiceprints::fold_single_line_voices(std::mem::take(&mut voiceprints));
         voiceprints = kept;
@@ -1300,6 +1299,8 @@ async fn stop_recording_for_session<R: Runtime>(
             }
         }
 
+        // After the save, which can still move the recording to another folder.
+        let meeting_folder = manager.get_meeting_folder();
         if let (Some(folder), false) = (&meeting_folder, own_voice.is_empty()) {
             match crate::diarization::voiceprints::write_own_voice(folder, &own_voice) {
                 Ok(()) => info!("Moved {} call-side voices that were the user to the mic side", own_voice.len()),
