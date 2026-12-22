@@ -1,17 +1,22 @@
 'use client';
 
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
+import { leaveMeeting } from '@/lib/leave-meeting';
 import { MessagesSquare } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 
 export default function FeedbackLink({ isCollapsed }: { isCollapsed: boolean }) {
   const pathname = usePathname();
+  const router = useRouter();
   const isActive = pathname === '/feedback';
   const link = (
     <Link
       href="/feedback"
-      replace={pathname === '/settings'}
+      onClick={(event) => {
+        event.preventDefault();
+        void leaveMeeting(() => pathname === '/settings' ? router.replace('/feedback') : router.push('/feedback'));
+      }}
       aria-label="Send Feedback"
       aria-current={isActive ? 'page' : undefined}
       className={`flex items-center justify-center rounded-lg transition-colors active:bg-gray-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-500 focus-visible:ring-offset-2 ${

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { leaveMeeting } from '@/lib/leave-meeting';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
@@ -57,7 +58,7 @@ export function SyncStatusLine() {
 
   return (
     <button
-      onClick={() => router.push('/settings')}
+      onClick={() => void leaveMeeting(() => router.push('/settings'))}
       title={status.last_error ?? 'Sync settings'}
       className={`w-full flex items-center justify-center px-3 pt-1 text-xs hover:underline ${color}`}
     >

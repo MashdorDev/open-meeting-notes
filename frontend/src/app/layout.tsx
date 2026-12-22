@@ -12,6 +12,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { useRouter } from 'next/navigation'
+import { leaveMeeting } from '@/lib/leave-meeting'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { RecordingStateProvider } from '@/contexts/RecordingStateContext'
 import { OllamaDownloadProvider } from '@/contexts/OllamaDownloadContext'
@@ -145,12 +146,26 @@ export default function RootLayout({
   // Back on a blank one.
   useEffect(() => {
     const unlisten = listen('open-settings', () => {
-      router.push('/settings');
+      void leaveMeeting(() => router.push('/settings'));
     });
     return () => {
       unlisten.then(fn => fn());
     };
   }, [router]);
+
+  // The tray's Start Recording: the home page starts one when it loads with
+  // this flag set.
+  useEffect(() => {
+    const start = async () => {
+      const left = await leaveMeeting(() => {
+        sessionStorage.setItem('autoStartRecording', 'true');
+        window.location.assign('/');
+      });
+      if (!left) await invoke('tray_start_blocked');
+    };
+    window.addEventListener('start-recording-from-tray', start);
+    return () => window.removeEventListener('start-recording-from-tray', start);
+  }, []);
 
   // Handle file drop for audio import
   const handleFileDrop = useCallback((paths: string[]) => {

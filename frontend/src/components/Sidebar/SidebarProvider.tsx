@@ -2,6 +2,7 @@
 
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
+import { leaveMeeting } from '@/lib/leave-meeting';
 import Analytics from '@/lib/analytics';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -203,8 +204,10 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
       } else {
         // Not on home - navigate and use auto-start mechanism
         console.log('Navigating to home page with auto-start flag');
-        sessionStorage.setItem('autoStartRecording', 'true');
-        router.push('/');
+        void leaveMeeting(() => {
+          sessionStorage.setItem('autoStartRecording', 'true');
+          router.push('/');
+        });
       }
 
       // Track recording initiation from sidebar

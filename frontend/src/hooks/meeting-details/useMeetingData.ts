@@ -5,15 +5,18 @@ import { CurrentMeeting, useSidebar } from '@/components/Sidebar/SidebarProvider
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
+import { dismissUnsavedNotice, trackUnsavedSummary } from '@/lib/leave-meeting';
 import { hasVisibleSummaryContent } from '@/lib/summary-content';
 
 interface UseMeetingDataProps {
   meeting: any;
   summaryData: MeetingSummary | null;
+  /** The summary as stored, before parsing. */
+  storedSummary: unknown;
   onMeetingUpdated?: () => Promise<void>;
 }
 
-export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMeetingDataProps) {
+export function useMeetingData({ meeting, summaryData, storedSummary, onMeetingUpdated }: UseMeetingDataProps) {
   // State
   // Use prop directly since summary generation fetches transcripts independently
   const transcripts = meeting.transcripts;
@@ -24,6 +27,19 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
 
   // Ref for BlockNoteSummaryView
   const blockNoteSummaryRef = useRef<BlockNoteSummaryViewRef>(null);
+
+  const storedSummaryRef = useRef(storedSummary);
+
+  const showSummary = useCallback((summary: MeetingSummary | null, stored: unknown) => {
+    storedSummaryRef.current = stored;
+    setAiSummary(summary);
+  }, []);
+
+  // Leaving this meeting saves the edit first.
+  useEffect(() => trackUnsavedSummary({
+    isUnsaved: () => blockNoteSummaryRef.current?.isDirty ?? false,
+    save: async () => { await blockNoteSummaryRef.current?.saveSummary(true); },
+  }), []);
 
   // Sidebar context
   const { setCurrentMeeting, setMeetings, meetings: sidebarMeetings } = useSidebar();
@@ -70,7 +86,7 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
 
 
 
-  const handleSaveSummary = useCallback(async (summary: MeetingSummary) => {
+  const handleSaveSummary = useCallback(async (summary: MeetingSummary, onlyIfCurrent = false) => {
     if (!hasVisibleSummaryContent(summary)) {
       throw new Error('Summary contains no visible content to save.');
     }
@@ -81,20 +97,16 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
     await invokeTauri('api_save_meeting_summary', {
       meetingId: meeting.id,
       summary: formattedSummary,
+      base: onlyIfCurrent ? storedSummaryRef.current : null,
     });
+    storedSummaryRef.current = formattedSummary;
   }, [meeting.id, meetingTitle]);
 
   const saveAllChanges = useCallback(async () => {
     setIsSaving(true);
     try {
-      // Save BlockNote editor changes if dirty
-      if (blockNoteSummaryRef.current?.isDirty) {
-        console.log('💾 Saving BlockNote editor changes...');
-        await blockNoteSummaryRef.current.saveSummary();
-      } else if (aiSummary) {
-        await handleSaveSummary(aiSummary);
-      }
-
+      await blockNoteSummaryRef.current?.saveSummary();
+      dismissUnsavedNotice();
       toast.success("Changes saved successfully");
     } catch (error) {
       console.error('Failed to save changes:', error);
@@ -102,7 +114,7 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
     } finally {
       setIsSaving(false);
     }
-  }, [aiSummary, handleSaveSummary]);
+  }, []);
 
   // Update meeting title from external source (e.g., AI summary)
   const updateMeetingTitle = useCallback((newTitle: string) => {
@@ -139,7 +151,7 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
 
     // Setters
     setMeetingTitle,
-    setAiSummary,
+    showSummary,
     setIsSummaryDirty,
 
     // Handlers
