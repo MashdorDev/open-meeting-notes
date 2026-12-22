@@ -37,6 +37,7 @@ import { useRouter } from 'next/navigation';
 import { useSidebar } from '../Sidebar/SidebarProvider';
 import { LANGUAGES } from '@/constants/languages';
 import { useTranscriptionModels, ModelOption } from '@/hooks/useTranscriptionModels';
+import { SparkImportDialog } from './SparkImportDialog';
 
 
 interface ImportAudioDialogProps {
@@ -78,6 +79,7 @@ export function ImportAudioDialog({
   const [selectedLang, setSelectedLang] = useState(selectedLanguage || 'auto');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [titleModifiedByUser, setTitleModifiedByUser] = useState(false);
+  const [showSpark, setShowSpark] = useState(false);
 
   // Always start as false — represents "dialog has not yet been opened".
   // Do NOT initialize from the `open` prop: if the component mounts with open=true
@@ -225,6 +227,8 @@ export function ImportAudioDialog({
   };
 
   return (
+    <>
+    <SparkImportDialog open={showSpark} onOpenChange={setShowSpark} />
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         className="sm:max-w-[500px]"
@@ -322,6 +326,16 @@ export function ImportAudioDialog({
                     )}
                   </Button>
                   <p className="text-sm text-gray-500 mt-2">MP4, WAV, MP3, FLAC, OGG, MKV, WebM, WMA</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenChange(false);
+                      setShowSpark(true);
+                    }}
+                    className="text-sm text-blue-600 hover:underline mt-3"
+                  >
+                    Import a transcript from Spark
+                  </button>
                 </div>
               )}
 
@@ -471,5 +485,6 @@ export function ImportAudioDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    </>
   );
 }
