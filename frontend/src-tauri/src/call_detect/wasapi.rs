@@ -8,6 +8,15 @@ use windows::Win32::System::Com::{CoCreateInstance, CoIncrementMTAUsage, CLSCTX_
 /// Executable names of the programs capturing from any microphone right now,
 /// other than this app.
 pub fn microphone_users() -> Vec<String> {
+    programs(eCapture)
+}
+
+/// The same for programs playing sound.
+pub fn speaker_users() -> Vec<String> {
+    programs(eRender)
+}
+
+fn programs(flow: EDataFlow) -> Vec<String> {
     // Setting COM up and tearing it down on every poll leaks about 2 KB each
     // time, so the process keeps it from the first poll on.
     static COM: std::sync::Once = std::sync::Once::new();
@@ -19,7 +28,7 @@ pub fn microphone_users() -> Vec<String> {
                 log::warn!("Call detection: COM unavailable: {}", e);
             }
         });
-        active_processes(eCapture)
+        active_processes(flow)
     };
     let pids = pids.unwrap_or_else(|e| {
         log::debug!("Call detection: audio sessions unavailable: {}", e);

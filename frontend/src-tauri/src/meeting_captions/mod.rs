@@ -224,6 +224,28 @@ pub fn set_paused(paused: bool) {
     PAUSED.store(paused, Ordering::SeqCst);
 }
 
+/// Whether Meet's captions are on screen, as far as the reader knows. Call
+/// detection uses it to tell a call that goes on from one that was left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Captions {
+    /// Not recording, paused, or no captions found yet.
+    Unknown,
+    Showing,
+    /// They went away then: the call was left, the tab closed or reloaded,
+    /// or captions were turned off.
+    GoneSince(Instant),
+}
+
+static CAPTIONS: Mutex<Captions> = Mutex::new(Captions::Unknown);
+
+pub fn captions() -> Captions {
+    *CAPTIONS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn set_captions(captions: Captions) {
+    *CAPTIONS.lock().unwrap_or_else(|p| p.into_inner()) = captions;
+}
+
 /// The reader thread of the current recording and the flag that stops it.
 type Reader = (Arc<AtomicBool>, JoinHandle<Vec<CaptionPiece>>);
 static RUNNING: Mutex<Option<Reader>> = Mutex::new(None);
@@ -316,6 +338,9 @@ fn capture<R>(stop: &AtomicBool, mut find: impl FnMut() -> Option<R>, mut read: 
         ticked = Instant::now();
         if paused {
             baseline = true;
+            if captions() == Captions::Showing {
+                set_captions(Captions::Unknown);
+            }
             // Search again as soon as the recording resumes.
             last_search = None;
             std::thread::sleep(READ_EVERY);
@@ -333,7 +358,9 @@ fn capture<R>(stop: &AtomicBool, mut find: impl FnMut() -> Option<R>, mut read: 
             }
         }
         if let Some(found) = &region {
-            match read(found) {
+            let read = read(found);
+            set_captions(if matches!(read, Read::Gone) { Captions::GoneSince(Instant::now()) } else { Captions::Showing });
+            match read {
                 Read::Texts(texts) => {
                     let blocks = parse_caption_texts(&texts);
                     if std::mem::take(&mut baseline) {
@@ -351,6 +378,7 @@ fn capture<R>(stop: &AtomicBool, mut find: impl FnMut() -> Option<R>, mut read: 
         }
         std::thread::sleep(READ_EVERY);
     }
+    set_captions(Captions::Unknown);
     let pieces = log.into_pieces();
     log::info!("Captured {} caption pieces", pieces.len());
     pieces
