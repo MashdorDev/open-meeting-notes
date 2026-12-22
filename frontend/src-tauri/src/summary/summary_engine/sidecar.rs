@@ -21,6 +21,10 @@ use super::models;
 // Sidecar State Management
 // ============================================================================
 
+/// Set once the app starts to exit. A summary that loses its helper retries,
+/// and a helper started that late would outlive the app.
+static APP_EXITING: AtomicBool = AtomicBool::new(false);
+
 /// Sidecar process manager with keep-alive and health monitoring
 pub struct SidecarManager {
     /// Child process handle
@@ -49,6 +53,10 @@ pub struct SidecarManager {
 
     /// Current model path (if loaded)
     current_model_path: Arc<RwLock<Option<PathBuf>>>,
+
+    /// Held while starting the sidecar or stopping it for idleness, so a new
+    /// request never gets a sidecar that is being stopped
+    lifecycle: Arc<Mutex<()>>,
 
     /// Idle timeout in seconds (configurable via env var)
     idle_timeout_secs: u64,
@@ -100,6 +108,7 @@ impl SidecarManager {
             active_request_count: Arc::new(AtomicUsize::new(0)),
             helper_binary_path,
             current_model_path: Arc::new(RwLock::new(None)),
+            lifecycle: Arc::new(Mutex::new(())),
             idle_timeout_secs,
         })
     }
@@ -261,6 +270,8 @@ impl SidecarManager {
 
     /// Ensure sidecar is running, spawn if needed
     pub async fn ensure_running(&self, model_path: PathBuf) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+
         // Check if already running with correct model
         {
             let current_model = self.current_model_path.read().await;
@@ -275,8 +286,23 @@ impl SidecarManager {
         self.spawn(model_path).await
     }
 
+    /// Refuse every later spawn. Call before `shutdown_for_exit`.
+    pub fn refuse_new_sidecars() {
+        APP_EXITING.store(true, Ordering::SeqCst);
+    }
+
+    /// Shut down for app exit, waiting first for a sidecar that is still starting
+    pub async fn shutdown_for_exit(&self) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.shutdown().await
+    }
+
     /// Spawn the sidecar process
     async fn spawn(&self, model_path: PathBuf) -> Result<()> {
+        if APP_EXITING.load(Ordering::SeqCst) {
+            return Err(anyhow!("The app is closing"));
+        }
+
         // Shutdown existing process if running
         self.shutdown().await?;
 
@@ -565,6 +591,7 @@ impl SidecarManager {
             active_request_count: self.active_request_count.clone(),
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
+            lifecycle: self.lifecycle.clone(),
             idle_timeout_secs: self.idle_timeout_secs,
         };
 
@@ -613,11 +640,12 @@ impl SidecarManager {
             active_request_count: self.active_request_count.clone(),
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
+            lifecycle: self.lifecycle.clone(),
             idle_timeout_secs: self.idle_timeout_secs,
         };
 
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
@@ -627,6 +655,8 @@ impl SidecarManager {
                     log::debug!("Idle check loop: shutdown flag set, exiting");
                     break;
                 }
+
+                let _lifecycle = manager.lifecycle.lock().await;
 
                 // Don't shutdown if we are busy
                 if manager.active_request_count.load(Ordering::SeqCst) > 0 {

@@ -271,6 +271,8 @@ pub async fn shutdown_sidecar_gracefully() -> Result<()> {
 /// Directly kills the process without waiting for active requests to complete.
 /// This is synchronous and blocks until the sidecar is terminated.
 pub async fn force_shutdown_sidecar() -> Result<()> {
+    SidecarManager::refuse_new_sidecars();
+
     let manager_opt = {
         let mut global_manager = SIDECAR_MANAGER.lock().await;
         global_manager.take()
@@ -278,8 +280,8 @@ pub async fn force_shutdown_sidecar() -> Result<()> {
 
     if let Some(manager) = manager_opt {
         log::info!("Force shutting down sidecar for app exit");
-        // Call shutdown() directly - sends shutdown command and force kills after 3s
-        manager.shutdown().await?;
+        // Sends the shutdown command and force kills after 3s
+        manager.shutdown_for_exit().await?;
     }
 
     Ok(())
