@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, ReactNode, useRef, useState, createContext } from 'react';
+import React, { useEffect, ReactNode, useMemo, useRef, useState, createContext } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
 import Analytics from '@/lib/analytics';
 import { load } from '@tauri-apps/plugin-store';
@@ -148,5 +148,7 @@ export default function AnalyticsProvider({ children }: AnalyticsProviderProps) 
     }
   }, [isAnalyticsOptedIn]);
 
-  return <AnalyticsContext.Provider value={{ isAnalyticsOptedIn, setIsAnalyticsOptedIn }}>{children}</AnalyticsContext.Provider>;
+  const value = useMemo(() => ({ isAnalyticsOptedIn, setIsAnalyticsOptedIn }), [isAnalyticsOptedIn]);
+
+  return <AnalyticsContext.Provider value={value}>{children}</AnalyticsContext.Provider>;
 }
