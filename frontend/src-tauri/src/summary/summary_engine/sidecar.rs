@@ -50,6 +50,10 @@ pub struct SidecarManager {
     /// Current model path (if loaded)
     current_model_path: Arc<RwLock<Option<PathBuf>>>,
 
+    /// Held while starting the sidecar or stopping it for idleness, so a new
+    /// request never gets a sidecar that is being stopped
+    lifecycle: Arc<Mutex<()>>,
+
     /// Idle timeout in seconds (configurable via env var)
     idle_timeout_secs: u64,
 }
@@ -100,6 +104,7 @@ impl SidecarManager {
             active_request_count: Arc::new(AtomicUsize::new(0)),
             helper_binary_path,
             current_model_path: Arc::new(RwLock::new(None)),
+            lifecycle: Arc::new(Mutex::new(())),
             idle_timeout_secs,
         })
     }
@@ -261,6 +266,8 @@ impl SidecarManager {
 
     /// Ensure sidecar is running, spawn if needed
     pub async fn ensure_running(&self, model_path: PathBuf) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+
         // Check if already running with correct model
         {
             let current_model = self.current_model_path.read().await;
@@ -565,6 +572,7 @@ impl SidecarManager {
             active_request_count: self.active_request_count.clone(),
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
+            lifecycle: self.lifecycle.clone(),
             idle_timeout_secs: self.idle_timeout_secs,
         };
 
@@ -613,11 +621,12 @@ impl SidecarManager {
             active_request_count: self.active_request_count.clone(),
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
+            lifecycle: self.lifecycle.clone(),
             idle_timeout_secs: self.idle_timeout_secs,
         };
 
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
@@ -627,6 +636,8 @@ impl SidecarManager {
                     log::debug!("Idle check loop: shutdown flag set, exiting");
                     break;
                 }
+
+                let _lifecycle = manager.lifecycle.lock().await;
 
                 // Don't shutdown if we are busy
                 if manager.active_request_count.load(Ordering::SeqCst) > 0 {

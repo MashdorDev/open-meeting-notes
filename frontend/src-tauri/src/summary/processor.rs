@@ -1,4 +1,5 @@
 use crate::summary::llm_client::{generate_summary, LLMProvider};
+use crate::summary::summary_engine::models::DEFAULT_MAX_TOKENS;
 use crate::summary::templates::Template;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -251,6 +252,22 @@ fn build_final_report_system_prompt(
     )
 }
 
+fn build_final_report_user_prompt(content: &str, custom_prompt: &str) -> String {
+    let mut prompt = format!("<transcript_chunks>\n{content}\n</transcript_chunks>\n");
+    if !custom_prompt.is_empty() {
+        prompt.push_str("\n\nUser Provided Context:\n\n<user_context>\n");
+        prompt.push_str(custom_prompt);
+        prompt.push_str("\n</user_context>");
+    }
+    prompt
+}
+
+/// Whether the final report prompt leaves room in the context for the report itself.
+fn final_prompt_fits(system_prompt: &str, user_prompt: &str, token_threshold: usize) -> bool {
+    rough_token_count(system_prompt) + rough_token_count(user_prompt) + DEFAULT_MAX_TOKENS as usize
+        <= token_threshold
+}
+
 const NONE_NOTED: &str = "None noted in this section.";
 
 /// A table whose rows hold nothing but placeholders becomes the plain
@@ -436,6 +453,10 @@ pub(crate) async fn generate_meeting_summary(
             info!("✓ Using cached English summary ({} chars), skipping pass 1", cached.len());
             (cached.to_string(), 1_i64, false)
         } else {
+            let final_system_prompt = build_final_report_system_prompt(
+                &template.to_section_instructions(),
+                &template.to_markdown_structure(),
+            );
             let mut content_to_summarize = text.to_string();
             let successful_chunk_count;
             let mut stage_reasoning_stripped = false;
@@ -510,10 +531,18 @@ pub(crate) async fn generate_meeting_summary(
                     return Err("Multi-level summarization failed: No chunks were processed successfully.".to_string());
                 }
                 successful_chunk_count = chunk_summaries.len() as i64;
-                content_to_summarize = if chunk_summaries.len() == 1 {
-                    chunk_summaries.remove(0)
+                let joined = chunk_summaries.join("\n---\n");
+                content_to_summarize = if chunk_summaries.len() == 1
+                    || final_prompt_fits(
+                        &final_system_prompt,
+                        &build_final_report_user_prompt(&joined, custom_prompt),
+                        token_threshold,
+                    )
+                {
+                    joined
                 } else {
-                    let prompt = build_combine_summary_user_prompt(&chunk_summaries.join("\n---\n"));
+                    info!("Chunk summaries do not fit the final prompt, combining them first");
+                    let prompt = build_combine_summary_user_prompt(&joined);
                     let completion = generate_summary(
                         client, provider, model_name, api_key,
                         "You are an expert at synthesizing meeting summaries.", &prompt,
@@ -532,17 +561,8 @@ pub(crate) async fn generate_meeting_summary(
             }
 
             info!("Generating final markdown report with template: {}", template_id);
-            let final_system_prompt = build_final_report_system_prompt(
-                &template.to_section_instructions(),
-                &template.to_markdown_structure(),
-            );
-            let mut final_user_prompt =
-                format!("<transcript_chunks>\n{content_to_summarize}\n</transcript_chunks>\n");
-            if !custom_prompt.is_empty() {
-                final_user_prompt.push_str("\n\nUser Provided Context:\n\n<user_context>\n");
-                final_user_prompt.push_str(custom_prompt);
-                final_user_prompt.push_str("\n</user_context>");
-            }
+            let final_user_prompt =
+                build_final_report_user_prompt(&content_to_summarize, custom_prompt);
             let completion = generate_summary(
                 client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
                 ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
@@ -723,6 +743,28 @@ mod tests {
 
         assert!(prompt.contains(ENGLISH_BASE_SUMMARY_INSTRUCTION));
         assert!(prompt.contains("<summaries>"));
+    }
+
+    #[test]
+    fn final_prompt_fits_only_with_room_for_the_report() {
+        let system = "s".repeat(1000); // 350 tokens
+        let user = "u".repeat(2000); // 700 tokens
+        let needed = 350 + 700 + DEFAULT_MAX_TOKENS as usize;
+
+        assert!(final_prompt_fits(&system, &user, needed));
+        assert!(!final_prompt_fits(&system, &user, needed - 1));
+    }
+
+    #[test]
+    fn long_user_context_counts_towards_the_final_prompt() {
+        let threshold = 32768 - 300;
+        let joined = ["c".repeat(3000), "d".repeat(3000)].join("\n---\n");
+
+        let short = build_final_report_user_prompt(&joined, "");
+        assert!(final_prompt_fits("system", &short, threshold));
+
+        let long = build_final_report_user_prompt(&joined, &"x".repeat(90_000));
+        assert!(!final_prompt_fits("system", &long, threshold));
     }
 
     #[test]

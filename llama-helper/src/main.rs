@@ -638,6 +638,8 @@ fn main() -> Result<()> {
                                 send_response(&Response::Response { text, error: None })?;
                             }
                             Err(e) => {
+                                // Stay up for a retry even if the failed run outlasted the idle timeout
+                                state.update_activity();
                                 send_response(&Response::Response {
                                     text: String::new(),
                                     error: Some(format!("Generation failed: {}", e)),

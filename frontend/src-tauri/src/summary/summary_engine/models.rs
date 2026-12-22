@@ -321,8 +321,9 @@ pub fn format_prompt(
 /// Default max tokens for generation (increased for better summary quality)
 pub const DEFAULT_MAX_TOKENS: i32 = 4096;
 
-/// Idle timeout for sidecar (seconds) - can be overridden via LLAMA_IDLE_TIMEOUT env var
-pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300; // 5 minutes
+/// Idle timeout for sidecar (seconds). Long enough for the title and speaker-name
+/// passes around a summary to reuse the loaded model. Can be overridden via LLAMA_IDLE_TIMEOUT env var
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 
 /// Generation timeout (how long to wait for a response)
 pub const GENERATION_TIMEOUT_SECS: u64 = 900; // 15 minutes
