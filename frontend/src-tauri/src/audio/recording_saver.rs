@@ -56,7 +56,7 @@ pub fn settle_own_voice(speaker: &mut Option<String>, label: &mut Option<String>
 /// While recording, each new or updated line is appended here; rewriting
 /// transcripts.json per line cost O(n^2) writes over a meeting. The full
 /// file is written once at stop, and rebuilt from this one after a crash.
-const JOURNAL_FILE: &str = "transcripts.jsonl";
+pub(super) const JOURNAL_FILE: &str = "transcripts.jsonl";
 
 /// Rebuilds transcripts.json from the journal a crashed recording left
 /// behind, with the folds and own-voice settled as at a clean stop.
@@ -115,7 +115,8 @@ fn write_segments_json(folder: &Path, segments: &[TranscriptSegment]) -> Result<
 }
 
 fn append_lines(path: &Path, segments: &[TranscriptSegment]) -> Result<()> {
-    let mut lines = String::new();
+    // The line break first ends a line that a failed write cut off.
+    let mut lines = String::from(if segments.len() > 1 { "\n" } else { "" });
     for segment in segments {
         lines.push_str(&serde_json::to_string(segment)?);
         lines.push('\n');
@@ -146,17 +147,29 @@ pub struct DeviceInfo {
     pub system_audio: Option<String>,
 }
 
+/// Changes when the recording has to go on in another folder.
+pub type MeetingFolder = Arc<Mutex<Option<PathBuf>>>;
+
+enum Journal {
+    Good,
+    /// A line failed to be written: the next one brings all of them.
+    Behind,
+    /// The folder does not answer: nothing more is written to it.
+    Stalled,
+}
+
 /// New recording saver using incremental saving strategy
 #[derive(Clone)]
 pub struct RecordingSaver {
     incremental_saver: Option<Arc<AsyncMutex<IncrementalAudioSaver>>>,
-    /// Changes when the recording has to go on in another folder.
-    meeting_folder: Arc<Mutex<Option<PathBuf>>>,
+    meeting_folder: MeetingFolder,
     meeting_name: Option<String>,
     save_folder: Option<PathBuf>,
     /// Where a recording goes on when its own folder is lost.
     fallback_folder: PathBuf,
+    on_moved: Option<Arc<dyn Fn(&Path, &Path) + Send + Sync>>,
     metadata: Arc<Mutex<Option<MeetingMetadata>>>,
+    journal: Arc<Mutex<Journal>>,
     writer: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     is_saving: Arc<Mutex<bool>>,
@@ -170,7 +183,9 @@ impl RecordingSaver {
             meeting_name: None,
             save_folder: None,
             fallback_folder: super::recording_preferences::get_default_recordings_folder(),
+            on_moved: None,
             metadata: Arc::new(Mutex::new(None)),
+            journal: Arc::new(Mutex::new(Journal::Good)),
             writer: Arc::new(Mutex::new(None)),
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
@@ -185,6 +200,11 @@ impl RecordingSaver {
     /// Set the folder the meeting folder is made in; the default when not set
     pub fn set_save_folder(&mut self, folder: PathBuf) {
         self.save_folder = Some(folder);
+    }
+
+    /// Called with the old and the new meeting folder when the recording moves
+    pub fn set_on_moved(&mut self, on_moved: impl Fn(&Path, &Path) + Send + Sync + 'static) {
+        self.on_moved = Some(Arc::new(on_moved));
     }
 
     /// Set device information in metadata
@@ -221,16 +241,38 @@ impl RecordingSaver {
             error!("Failed to lock transcript segments for adding segment {}", segment.id);
         }
 
-        if let Some(folder) = self.get_meeting_folder() {
-            if let Err(e) = append_lines(&folder.join(JOURNAL_FILE), &[segment]) {
+        self.append_to_journal(segment);
+    }
+
+    fn append_to_journal(&self, segment: TranscriptSegment) {
+        let mut journal = self.journal.lock().unwrap();
+        let Some(folder) = self.get_meeting_folder() else { return };
+        let segments = match *journal {
+            Journal::Good => vec![segment],
+            Journal::Behind => self.get_transcript_segments(),
+            Journal::Stalled => return,
+        };
+        // On its own thread: the caller holds the recording manager, which a
+        // dead network share must not block.
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(append_lines(&folder.join(JOURNAL_FILE), &segments)));
+        *journal = match result.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => Journal::Good,
+            Ok(Err(e)) => {
                 warn!("Failed to append to the transcript journal: {}", e);
+                Journal::Behind
             }
-        }
+            Err(_) => {
+                warn!("The transcript journal does not answer");
+                Journal::Stalled
+            }
+        };
     }
 
     /// Goes on in a new meeting folder under the default recordings folder.
     /// The caller holds the audio saver, so no part is written meanwhile.
     fn move_to_fallback(&self, audio: Option<&mut IncrementalAudioSaver>) -> Result<()> {
+        let mut journal = self.journal.lock().unwrap();
         let old = self.get_meeting_folder().ok_or_else(|| anyhow::anyhow!("no meeting folder"))?;
         anyhow::ensure!(old.parent() != Some(self.fallback_folder.as_path()), "already in the default folder");
         let name = self.meeting_name.as_deref().unwrap_or("Meeting");
@@ -242,8 +284,12 @@ impl RecordingSaver {
         if let Some(audio) = audio {
             audio.move_to(new.clone())?;
         }
-        *self.meeting_folder.lock().unwrap() = Some(new);
+        *self.meeting_folder.lock().unwrap() = Some(new.clone());
+        *journal = Journal::Good;
         warn!("The meeting folder is lost, the recording goes on in the default recordings folder");
+        if let Some(on_moved) = &self.on_moved {
+            on_moved(&old, &new);
+        }
         Ok(())
     }
 
@@ -634,6 +680,11 @@ impl RecordingSaver {
         self.meeting_folder.lock().unwrap().clone()
     }
 
+    /// The same, for a task that outlives this recording: it follows a move.
+    pub fn meeting_folder_handle(&self) -> MeetingFolder {
+        self.meeting_folder.clone()
+    }
+
     /// Get accumulated transcript segments (for reload sync)
     pub fn get_transcript_segments(&self) -> Vec<TranscriptSegment> {
         if let Ok(segments) = self.transcript_segments.lock() {
@@ -755,6 +806,18 @@ mod journal_tests {
         assert_eq!(saved(dir.path()).len(), 1);
         assert!(!dir.path().join(JOURNAL_FILE).exists());
     }
+
+    #[test]
+    fn the_journal_catches_up_after_a_failed_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("meeting");
+        let saver = RecordingSaver::new();
+        *saver.meeting_folder.lock().unwrap() = Some(folder.clone());
+        saver.add_transcript_segment(line(1, "one", None));
+        std::fs::create_dir(&folder).unwrap();
+        saver.add_transcript_segment(line(2, "two", None));
+        assert_eq!(rebuild_transcripts_from_journal(&folder).unwrap(), Some(2));
+    }
 }
 
 #[cfg(test)]
@@ -770,12 +833,15 @@ mod lost_folder_tests {
 
     /// Records in "drive", with "default" to fall back on. A number is one
     /// chunk of that many seconds, "-" takes the drive away, "+" brings it
-    /// back.
-    async fn record(dir: &Path, steps: &[&str]) -> RecordingSaver {
+    /// back. Returns the saver and the folders the recording moved to.
+    async fn record(dir: &Path, steps: &[&str]) -> (RecordingSaver, Vec<PathBuf>) {
         let mut saver = RecordingSaver::new();
         saver.set_meeting_name(Some("Team standup".to_string()));
         saver.set_save_folder(dir.join("drive"));
         saver.fallback_folder = dir.join("default");
+        let moves: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let seen = moves.clone();
+        saver.set_on_moved(move |_, new| seen.lock().unwrap().push(new.to_path_buf()));
         saver.initialize_meeting_folder("Team standup", true).unwrap();
         let audio = saver.incremental_saver.clone().unwrap();
         for step in steps {
@@ -786,7 +852,8 @@ mod lost_folder_tests {
                 seconds => saver.save_chunk(&mut *audio.lock().await, tone(seconds.parse().unwrap())).await,
             }
         }
-        saver
+        let moves = moves.lock().unwrap().clone();
+        (saver, moves)
     }
 
     /// Merges the audio and returns which seconds of it have sound.
@@ -807,17 +874,17 @@ mod lost_folder_tests {
     #[tokio::test]
     async fn one_failed_write_does_not_move_the_recording() {
         let dir = tempfile::tempdir().unwrap();
-        let saver = record(dir.path(), &["30", "-", "30", "+", "5", "10", "stop"]).await;
+        let (saver, moves) = record(dir.path(), &["30", "-", "30", "+", "5", "10", "stop"]).await;
         assert_eq!(finish(&saver).await, vec![true; 75]);
-        assert!(!dir.path().join("default").exists());
+        assert!(moves.is_empty() && !dir.path().join("default").exists());
     }
 
     #[tokio::test]
     async fn a_drive_gone_for_good_leaves_silence_for_its_parts() {
         let dir = tempfile::tempdir().unwrap();
-        let saver = record(dir.path(), &["30", "30", "-", "30", "5", "30", "10", "stop"]).await;
+        let (saver, moves) = record(dir.path(), &["30", "30", "-", "30", "5", "30", "10", "stop"]).await;
         assert_eq!(finish(&saver).await, [vec![false; 60], vec![true; 75]].concat());
-        assert_eq!(std::fs::read_dir(dir.path().join("default")).unwrap().count(), 1, "moved once");
+        assert_eq!(moves, [saver.get_meeting_folder().unwrap()], "told once");
         let old = std::fs::read_dir(dir.path().join("gone")).unwrap().next().unwrap().unwrap().path();
         assert!(old.join(".checkpoints/audio_chunk_001.mp4").exists(), "unmerged parts are kept");
     }
@@ -825,14 +892,16 @@ mod lost_folder_tests {
     #[tokio::test]
     async fn a_drive_back_at_stop_gives_its_parts() {
         let dir = tempfile::tempdir().unwrap();
-        let saver = record(dir.path(), &["30", "30", "-", "30", "5", "+", "10", "stop"]).await;
+        let (saver, moves) = record(dir.path(), &["30", "30", "-", "30", "5", "+", "10", "stop"]).await;
         assert_eq!(finish(&saver).await, vec![true; 105]);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(std::fs::read_dir(dir.path().join("drive")).unwrap().count(), 0, "nothing left behind");
     }
 
     #[tokio::test]
     async fn parts_not_copied_in_time_are_silent_and_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let saver = record(dir.path(), &["30", "30", "-", "30", "5", "+", "10", "stop"]).await;
+        let (saver, _) = record(dir.path(), &["30", "30", "-", "30", "5", "+", "10", "stop"]).await;
         saver.incremental_saver.as_ref().unwrap().lock().await.restore_budget = Duration::ZERO;
         assert_eq!(finish(&saver).await, [vec![false; 60], vec![true; 45]].concat());
         let old = std::fs::read_dir(dir.path().join("drive")).unwrap().next().unwrap().unwrap().path();
@@ -844,7 +913,7 @@ mod lost_folder_tests {
     #[tokio::test]
     async fn a_disk_that_wakes_up_at_stop_keeps_the_recording() {
         let dir = tempfile::tempdir().unwrap();
-        let saver = record(dir.path(), &["10"]).await;
+        let (saver, _) = record(dir.path(), &["10"]).await;
         // Stands in for the disk: the write at stop waits for this lock.
         let metadata = saver.metadata.clone();
         let (held, ready) = std::sync::mpsc::channel();
@@ -861,15 +930,15 @@ mod lost_folder_tests {
     #[tokio::test]
     async fn a_drive_lost_just_before_the_stop_moves_the_recording() {
         let dir = tempfile::tempdir().unwrap();
-        let saver = record(dir.path(), &["30", "10", "-", "stop"]).await;
+        let (saver, moves) = record(dir.path(), &["30", "10", "-", "stop"]).await;
         assert_eq!(finish(&saver).await, [vec![false; 30], vec![true; 10]].concat());
-        assert!(saver.get_meeting_folder().unwrap().starts_with(dir.path().join("default")));
+        assert_eq!(moves.len(), 1);
     }
 
     #[tokio::test]
     async fn a_crash_after_the_move_recovers_and_a_missing_part_is_silent() {
         let dir = tempfile::tempdir().unwrap();
-        let saver = record(dir.path(), &["30", "30", "-", "30", "5"]).await;
+        let (saver, _) = record(dir.path(), &["30", "30", "-", "30", "5"]).await;
         std::fs::rename(dir.path().join("gone"), dir.path().join("drive")).unwrap();
         let old = std::fs::read_dir(dir.path().join("drive")).unwrap().next().unwrap().unwrap().path();
         std::fs::remove_file(old.join(".checkpoints/audio_chunk_001.mp4")).unwrap();

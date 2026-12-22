@@ -271,10 +271,12 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
   // Stays until closed: a recording can start with nobody looking at the window.
   useEffect(() => {
-    const unlisten = listen<{ chosen: string; used: string }>('recordings-folder-fallback', ({ payload }) => {
+    const unlisten = listen<{ chosen: string; used: string; meeting_folder?: string }>('recordings-folder-fallback', ({ payload }) => {
       toast.warning('Your recordings folder cannot be used', {
         id: 'recordings-folder-fallback',
-        description: `${payload.chosen} is missing or read-only. New meetings are saved in ${payload.used} instead.`,
+        description: payload.meeting_folder
+          ? `${payload.chosen} stopped working. This meeting is now saved in ${payload.used}. Audio from before that is added if the folder is back when you stop.`
+          : `${payload.chosen} is missing or read-only. New meetings are saved in ${payload.used} instead.`,
         duration: Infinity,
       });
     });

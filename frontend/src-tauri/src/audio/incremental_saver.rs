@@ -64,6 +64,7 @@ pub struct IncrementalAudioSaver {
     failures: u32,
     attempts: u32,
     pub(super) restore_budget: Duration,
+    moved_from: Option<PathBuf>,
 }
 
 impl IncrementalAudioSaver {
@@ -92,6 +93,7 @@ impl IncrementalAudioSaver {
             failures: 0,
             attempts: 0,
             restore_budget: RESTORE_BUDGET,
+            moved_from: None,
         })
     }
 
@@ -142,7 +144,7 @@ impl IncrementalAudioSaver {
             .collect();
         std::fs::write(checkpoints_dir.join(EARLIER_PARTS_FILE), serde_json::to_vec(&parts)?)?;
         self.checkpoints_dir = checkpoints_dir;
-        self.meeting_folder = meeting_folder;
+        self.moved_from = Some(std::mem::replace(&mut self.meeting_folder, meeting_folder));
         self.failures = 0;
         self.next_write_samples = self.checkpoint_interval_samples;
         Ok(())
@@ -222,7 +224,7 @@ impl IncrementalAudioSaver {
             return Err(anyhow!("No audio checkpoints to merge - recording may have failed"));
         }
 
-        restore_earlier_parts(&self.checkpoints_dir, self.restore_budget).await?;
+        let all_restored = restore_earlier_parts(&self.checkpoints_dir, self.restore_budget).await?;
 
         // Merge all checkpoints using FFmpeg concat
         let final_audio_path = self.meeting_folder.join("audio.mp4");
@@ -233,6 +235,12 @@ impl IncrementalAudioSaver {
         if let Err(_) = std::fs::remove_dir_all(&self.checkpoints_dir) {
             warn!("Failed to clean up checkpoints");
             // Non-fatal - user can manually delete
+        }
+
+        if let (Some(old), true) = (self.moved_from.take(), all_restored) {
+            if let Err(e) = timed(WRITE_TIMEOUT, move || remove_moved_folder(&old)).await {
+                warn!("Failed to clean up the folder the recording started in: {}", e);
+            }
         }
 
         info!("Finalized recording");
@@ -322,11 +330,11 @@ impl IncrementalAudioSaver {
 
 /// Puts the parts listed in EARLIER_PARTS_FILE next to the later ones, under
 /// the names the merge expects. A part that cannot be read becomes silence of
-/// the same length, so transcript times still match.
-async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Result<()> {
+/// the same length, so transcript times still match. Returns whether all were read.
+async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Result<bool> {
     let parts: Vec<EarlierPart> = match std::fs::read(checkpoints_dir.join(EARLIER_PARTS_FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e.into()),
     };
     let started = std::time::Instant::now();
@@ -366,6 +374,17 @@ async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Resu
     if missing > 0 {
         warn!("{} earlier parts of the recording are missing and are silent in the audio", missing);
     }
+    Ok(missing == 0)
+}
+
+/// Removes what a recording that moved left behind, once all of it is in the
+/// new folder. Files it does not know keep the folder.
+fn remove_moved_folder(folder: &Path) -> Result<()> {
+    std::fs::remove_dir_all(folder.join(".checkpoints"))?;
+    for file in ["metadata.json", super::recording_saver::JOURNAL_FILE, crate::diarization::voiceprints::LIVE_VOICES_FILE] {
+        let _ = std::fs::remove_file(folder.join(file));
+    }
+    std::fs::remove_dir(folder)?;
     Ok(())
 }
 

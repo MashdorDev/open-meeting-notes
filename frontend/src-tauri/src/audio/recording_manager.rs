@@ -571,8 +571,14 @@ impl RecordingManager {
     }
 
     /// Set the folder this recording's meeting folder is made in
-    pub fn set_save_folder(&mut self, folder: std::path::PathBuf) {
+    pub fn set_save_folder<R: tauri::Runtime>(&mut self, folder: std::path::PathBuf, app: &tauri::AppHandle<R>) {
         self.recording_saver.set_save_folder(folder);
+        let app = app.clone();
+        self.recording_saver.set_on_moved(move |old, new| {
+            let _ = tauri::Emitter::emit(&app, "recordings-folder-fallback", serde_json::json!({
+                "chosen": old.parent(), "used": new.parent(), "meeting_folder": new,
+            }));
+        });
     }
 
     /// Makes sure the meeting folder can be written to, or moves the recording
@@ -627,6 +633,10 @@ impl RecordingManager {
     /// Returns None if no meeting name was set or folder structure not initialized
     pub fn get_meeting_folder(&self) -> Option<std::path::PathBuf> {
         self.recording_saver.get_meeting_folder()
+    }
+
+    pub fn meeting_folder_handle(&self) -> super::recording_saver::MeetingFolder {
+        self.recording_saver.meeting_folder_handle()
     }
 
     /// Take ownership of the device event receiver for use by a background processor.

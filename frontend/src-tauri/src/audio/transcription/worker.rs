@@ -485,13 +485,16 @@ pub fn start_transcription_task<R: Runtime>(
                     if folder.is_none() {
                         folder = crate::audio::recording_commands::current_meeting_folder();
                     }
-                    let Some(folder) = &folder else { continue };
+                    let Some(folder) = folder.as_ref().and_then(|f| f.lock().unwrap().clone()) else { continue };
                     let voices = diarization.voiceprints();
                     if voices.is_empty() {
                         continue;
                     }
                     let live = crate::diarization::voiceprints::LiveVoices { voices, own_voice: diarization.own_voice_labels() };
-                    if let Err(e) = crate::diarization::voiceprints::update_live_voices(folder, live, &mut written) {
+                    let saved = tokio::task::block_in_place(|| {
+                        crate::diarization::voiceprints::update_live_voices(&folder, live, &mut written)
+                    });
+                    if let Err(e) = saved {
                         warn!("Failed to keep the voices heard so far: {}", e);
                     }
                 }
