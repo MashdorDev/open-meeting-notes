@@ -83,7 +83,7 @@ Live diarization runs beside transcription ([diarization/](../frontend/src-tauri
 
 | File | Written | Holds |
 | --- | --- | --- |
-| `speakers-live.json` | every 30 s while recording | the voices so far, so a crash does not lose them; removed on a clean stop |
+| `speakers-live.json` | every 30 s while recording, when the voices changed | the voices so far, so a crash does not lose them; removed on a clean stop |
 | `speakers.json` | at stop | one voiceprint per label, plus any name guessed for it |
 | `speaker-folds.json` | at stop | labels with a single line, folded into their closest voice (or unlabelled) |
 | `own-voice.json` | at stop | call-side labels that are really the user's own voice coming back through the call |
