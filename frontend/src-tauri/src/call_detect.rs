@@ -1,7 +1,14 @@
 //! Notices when a call app starts using the microphone (a Zoom, Teams or
 //! Meet call) and offers to record it, so nobody has to remember to press
-//! record. It only looks at which apps hold the microphone, never at what
-//! they capture.
+//! record. When the call ends during a recording, however that recording was
+//! started, it asks whether to stop; it never stops one by itself. It only
+//! looks at which apps hold the microphone, never at what they capture.
+//!
+//! An app letting go of the microphone is not yet the end of a call: Firefox
+//! releases it a few seconds after muting in Meet. While the app still plays
+//! sound, or Meet still shows its captions, the call goes on. When the
+//! captions go away in the same moment as the microphone, the call was left
+//! and the sound is something else, such as music in another tab.
 //!
 //! macOS 14+ lists the audio clients and whether each is taking input
 //! (Core Audio process objects, by bundle id). Windows lists the audio
@@ -9,24 +16,32 @@
 //! running. (Its consent store in the registry also names the apps using the
 //! microphone, but newer Windows 11 builds stopped updating it.)
 
+use crate::meeting_captions::Captions;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Runtime};
 use tauri_plugin_store::StoreExt;
 
 #[cfg(windows)]
 mod wasapi;
 #[cfg(windows)]
-use wasapi::microphone_users;
+use wasapi::{microphone_users, speaker_users};
 
 const POLL_EVERY: Duration = Duration::from_secs(3);
 /// Polls in a row an app must hold the microphone before it counts as a
 /// call: a voice memo or a quick dictation shouldn't trigger a prompt.
 const POLLS_TO_START: u32 = 2;
-/// Polls in a row without the microphone before a call counts as over.
-const POLLS_TO_END: u32 = 3;
+/// Polls in a row without any sign of a call before it counts as over: long
+/// enough to reload Meet, whose lobby takes the microphone again.
+const POLLS_TO_END: u32 = 8;
+/// How close together the microphone and Meet's captions must go for it to
+/// be one act, leaving the call. A poll sees the microphone go up to 3 s late.
+const LEFT_TOGETHER: Duration = Duration::from_secs(6);
+/// After this long without the microphone, taking it again may be a new call
+/// in an app that never went quiet (music in the browser), so it is offered.
+const NEW_CALL_AFTER: Duration = Duration::from_secs(5 * 60);
 
 const STORE_FILE: &str = "call-detection.json";
 const SETTINGS_KEY: &str = "settings";
@@ -150,12 +165,23 @@ pub struct CallEvent {
 /// Ids of the apps taking microphone input right now, other than this one.
 #[cfg(target_os = "macos")]
 fn microphone_users() -> Vec<String> {
+    audio_users(|p| p.is_running_input().unwrap_or(false))
+}
+
+/// Ids of the apps playing sound right now, other than this one.
+#[cfg(target_os = "macos")]
+fn speaker_users() -> Vec<String> {
+    audio_users(|p| p.is_running_output().unwrap_or(false))
+}
+
+#[cfg(target_os = "macos")]
+fn audio_users(running: impl Fn(&cidre::core_audio::Process) -> bool) -> Vec<String> {
     use cidre::core_audio as ca;
     let me = std::process::id() as i32;
     let Ok(processes) = ca::System::processes() else { return Vec::new() };
     processes
         .iter()
-        .filter(|p| p.is_running_input().unwrap_or(false))
+        .filter(|p| running(p))
         .filter(|p| p.pid().map_or(true, |pid| pid != me))
         .filter_map(|p| p.bundle_id().ok().map(|id| id.to_string()))
         .collect()
@@ -166,42 +192,98 @@ fn microphone_users() -> Vec<String> {
     Vec::new()
 }
 
-/// Turns each poll's call apps into start and end events, with the
-/// debouncing above. Pure, so it can be tested without a microphone.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn speaker_users() -> Vec<String> {
+    Vec::new()
+}
+
+fn call_apps(ids: Vec<String>) -> HashSet<&'static str> {
+    ids.iter().filter_map(|id| classify(id)).map(|a| a.key).collect()
+}
+
+/// What a poll saw.
+struct Signals {
+    now: Instant,
+    /// Call apps using the microphone.
+    mic: HashSet<&'static str>,
+    /// Call apps playing sound.
+    sound: HashSet<&'static str>,
+    captions: Captions,
+}
+
+struct Call {
+    /// Polls in a row with the microphone, until it counts as a call.
+    seen: u32,
+    active: bool,
+    last_mic: Instant,
+    /// When there was last any sign of the call: microphone, sound, captions.
+    last_sign: Instant,
+    /// Polls in a row without any sign of the call.
+    quiet: u32,
+}
+
+/// Turns each poll's signals into start and end events. Pure, so it can be
+/// tested without a microphone.
 #[derive(Default)]
 struct Tracker {
-    seen: HashMap<&'static str, u32>,
-    missing: HashMap<&'static str, u32>,
-    active: HashSet<&'static str>,
+    calls: HashMap<&'static str, Call>,
 }
 
 impl Tracker {
-    /// Returns (started, ended) app keys for this poll.
-    fn poll(&mut self, present: &HashSet<&'static str>) -> (Vec<&'static str>, Vec<&'static str>) {
+    /// Whether a call's app is off the microphone, so its other signals count.
+    fn needs_sound(&self, mic: &HashSet<&'static str>) -> bool {
+        self.calls.iter().any(|(key, call)| call.active && !mic.contains(key))
+    }
+
+    /// Returns the calls that started, with whether that is certain (a browser
+    /// back on the microphone after a long time may be a new call or an
+    /// unmute, as its sound can be music), and those that ended with when there
+    /// was last a sign of them.
+    fn poll(&mut self, s: &Signals) -> (Vec<(&'static str, bool)>, Vec<(&'static str, Instant)>) {
         let mut started = Vec::new();
         let mut ended = Vec::new();
-        for &key in present {
-            self.missing.remove(key);
-            let count = self.seen.entry(key).or_insert(0);
-            *count += 1;
-            if *count >= POLLS_TO_START && self.active.insert(key) {
-                started.push(key);
+        for &key in &s.mic {
+            let call = self.calls.entry(key).or_insert(Call { seen: 0, active: false, last_mic: s.now, last_sign: s.now, quiet: 0 });
+            call.seen += 1;
+            let again = call.active && key == "browser" && s.now.duration_since(call.last_mic) >= NEW_CALL_AFTER;
+            if again || (!call.active && call.seen >= POLLS_TO_START) {
+                call.active = true;
+                started.push((key, !again));
             }
+            call.last_mic = s.now;
+            call.last_sign = s.now;
+            call.quiet = 0;
         }
-        let gone: Vec<&'static str> = self.seen.keys().copied().filter(|k| !present.contains(k)).collect();
-        for key in gone {
-            let misses = self.missing.entry(key).or_insert(0);
-            *misses += 1;
-            if *misses >= POLLS_TO_END {
-                self.seen.remove(key);
-                self.missing.remove(key);
-                if self.active.remove(key) {
-                    ended.push(key);
-                }
+        self.calls.retain(|key, call| {
+            if s.mic.contains(key) {
+                return true;
             }
-        }
+            if !call.active {
+                return false;
+            }
+            let goes_on = match s.captions {
+                Captions::Showing if *key == "browser" => true,
+                Captions::GoneSince(gone) if *key == "browser" => s.sound.contains(key) && !within(gone, call.last_mic, LEFT_TOGETHER),
+                _ => s.sound.contains(key),
+            };
+            if goes_on {
+                call.quiet = 0;
+                call.last_sign = s.now;
+            } else {
+                call.quiet += 1;
+            }
+            let over = call.quiet >= POLLS_TO_END;
+            if over {
+                ended.push((*key, call.last_sign));
+            }
+            !over
+        });
         (started, ended)
     }
+}
+
+fn within(a: Instant, b: Instant, limit: Duration) -> bool {
+    a.saturating_duration_since(b).max(b.saturating_duration_since(a)) <= limit
 }
 
 /// Through the notification manager, so the user's notification consent
@@ -220,8 +302,9 @@ async fn notify<R: Runtime>(app: &AppHandle<R>, title: &str, body: &str) {
 
 /// Which recording belongs to which call. Record (or auto-start) leaves a
 /// pending mark; the next recording to start within a short wait claims it
-/// by its session number. Stop acts only on that exact recording, so a
-/// recording the user started by hand, even right after, is never ended.
+/// by its session number. Only that call's end is then asked about. Without
+/// a mark (record pressed by hand) any call that went on during the recording
+/// is, also one that was muted all along.
 #[derive(Debug, Clone, PartialEq)]
 enum CallMark {
     Pending { key: String, at: std::time::Instant, after_session: u64 },
@@ -229,6 +312,10 @@ enum CallMark {
 }
 
 static CALL_MARK: std::sync::Mutex<Option<CallMark>> = std::sync::Mutex::new(None);
+
+/// The recording each call's last prompt was about. Stop acts only on that
+/// recording, so an old prompt never ends a later one.
+static ASKED: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
 
 /// How long a pending mark waits for its recording: Record reloads the page
 /// and the recording starts a few seconds later. A start after this is
@@ -276,9 +363,20 @@ fn mark_for_session(session: u64, started: Option<std::time::Instant>) -> Option
     }
 }
 
-/// The call the running recording was started for, if any.
-fn recording_for_call() -> Option<String> {
-    mark_for_session(current_session(), crate::audio::recording_commands::recording_started_at())
+/// Whether the end of a call is worth asking about: `call_recording` is the
+/// call the running recording was started for, `recording_since` its start.
+/// `silenced` is an ignored app, or another call still using the microphone (a
+/// voice search during a Zoom call must not offer to stop recording it).
+fn should_ask(key: &str, last_sign: Instant, call_recording: Option<&str>, recording_since: Option<Instant>, silenced: bool) -> bool {
+    match call_recording {
+        Some(call) => call == key,
+        None => !silenced && recording_since.is_some_and(|start| last_sign >= start),
+    }
+}
+
+/// Whether this call's last prompt was about this recording.
+fn asked_about(key: &str, session: u64) -> bool {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).get(key) == Some(&session)
 }
 
 /// The prompt's Record: remembers which call the recording is for.
@@ -287,12 +385,11 @@ pub fn mark_recording_for_call(key: String) {
     mark_pending(key);
 }
 
-/// The call-ended prompt's Stop: stops only a recording started for that
-/// call, never one started by hand.
+/// The call-ended prompt's Stop: stops only the recording it asked about.
 #[tauri::command]
 pub async fn stop_recording_for_call<R: Runtime>(app: AppHandle<R>, key: String) -> bool {
-    if !crate::is_recording() || recording_for_call().as_deref() != Some(key.as_str()) {
-        info!("Call detection: Stop for {} refused, the running recording isn't that call's", key);
+    if !crate::is_recording() || !asked_about(&key, current_session()) {
+        info!("Call detection: Stop for {} refused, it wasn't asked about the running recording", key);
         return false;
     }
     info!("Call detection: stopping the {} call's recording", key);
@@ -319,27 +416,38 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
                 tracker = Tracker::default();
                 continue;
             }
-            let users = tokio::task::spawn_blocking(microphone_users).await.unwrap_or_default();
+            let now = Instant::now();
             // Every call app is tracked; the ignore list only silences
             // prompts, so unticking an app mid-call doesn't look like the
             // call ended.
-            let present: HashSet<&'static str> = users.iter().filter_map(|id| classify(id)).map(|a| a.key).collect();
-            let (started, ended) = tracker.poll(&present);
+            let mic = call_apps(tokio::task::spawn_blocking(microphone_users).await.unwrap_or_default());
+            let sound = if tracker.needs_sound(&mic) {
+                call_apps(tokio::task::spawn_blocking(speaker_users).await.unwrap_or_default())
+            } else {
+                HashSet::new()
+            };
+            let ignored = |key: &str| settings.ignored_apps.iter().any(|k| k == key);
+            let on_a_call = mic.iter().any(|key| !ignored(key));
+            let (started, ended) = tracker.poll(&Signals { now, mic, sound, captions: crate::meeting_captions::captions() });
             let recording = crate::is_recording();
+            let session = current_session();
+            let recording_since = crate::audio::recording_commands::recording_started_at();
             // Claim a pending mark as soon as its recording starts. Checking
             // only when the call ends would find the 20 s wait long over.
-            let call_recording = if recording { recording_for_call() } else { None };
-            for key in started {
+            let call_recording = if recording { mark_for_session(session, recording_since) } else { None };
+            for (key, certain) in started {
                 let Some(call_app) = CALL_APPS.iter().find(|a| a.key == key) else { continue };
                 info!(
                     "Call detection: {} started using the microphone{}",
                     call_app.name,
                     if recording { " (already recording)" } else { "" }
                 );
-                if recording || settings.ignored_apps.iter().any(|k| k == key) || !onboarding_done(&app).await {
+                if recording || ignored(key) || !onboarding_done(&app).await {
                     continue;
                 }
-                let auto_started = settings.auto_start;
+                // An unmute must not start recording a call the user chose to
+                // stop recording, so when in doubt only ask.
+                let auto_started = settings.auto_start && certain;
                 if auto_started {
                     // The recording-started notification says it began.
                     mark_pending(key.to_string());
@@ -349,11 +457,12 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
                 }
                 let _ = app.emit("call-detected", CallEvent { key: key.into(), name: call_app.name.into(), auto_started });
             }
-            for key in ended {
+            for (key, last_sign) in ended {
                 let Some(call_app) = CALL_APPS.iter().find(|a| a.key == key) else { continue };
-                info!("Call detection: {} stopped using the microphone", call_app.name);
-                if call_recording.as_deref() == Some(key) {
-                    info!("Call detection: asking whether to stop the {} call's recording", key);
+                info!("Call detection: the {} call ended", call_app.name);
+                if recording && should_ask(key, last_sign, call_recording.as_deref(), recording_since, ignored(key) || on_a_call) {
+                    info!("Call detection: asking whether to stop recording {}", session);
+                    ASKED.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), session);
                     let _ = app.emit("call-ended", CallEvent { key: key.into(), name: call_app.name.into(), auto_started: false });
                 }
             }
@@ -369,20 +478,110 @@ mod tests {
         keys.iter().copied().collect()
     }
 
+    /// Polls the tracker every 3 s from a fixed start.
+    struct Run {
+        tracker: Tracker,
+        start: Instant,
+        polls: u32,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            Self { tracker: Tracker::default(), start: Instant::now(), polls: 0 }
+        }
+
+        fn now(&self) -> Instant {
+            self.start + POLL_EVERY * self.polls
+        }
+
+        /// Polls `n` times; returns the keys that started and ended.
+        fn poll(&mut self, n: u32, mic: &[&'static str], sound: &[&'static str], captions: Captions) -> (Vec<(&'static str, bool)>, Vec<&'static str>) {
+            let (mut started, mut ended) = (Vec::new(), Vec::new());
+            for _ in 0..n {
+                self.polls += 1;
+                let (s, e) = self.tracker.poll(&Signals { now: self.now(), mic: set(mic), sound: set(sound), captions });
+                started.extend(s);
+                ended.extend(e.into_iter().map(|(key, _)| key));
+            }
+            (started, ended)
+        }
+    }
+
     #[test]
-    fn a_call_starts_after_two_polls_and_ends_after_three_without() {
-        let mut t = Tracker::default();
-        assert_eq!(t.poll(&set(&["zoom"])), (vec![], vec![]));
-        assert_eq!(t.poll(&set(&["zoom"])), (vec!["zoom"], vec![]));
-        assert_eq!(t.poll(&set(&["zoom"])), (vec![], vec![]));
-        assert_eq!(t.poll(&set(&[])), (vec![], vec![]));
-        assert_eq!(t.poll(&set(&[])), (vec![], vec![]));
-        assert_eq!(t.poll(&set(&[])), (vec![], vec!["zoom"]));
-        // A brief gap inside a call doesn't end it.
-        t.poll(&set(&["teams"]));
-        t.poll(&set(&["teams"]));
-        t.poll(&set(&[]));
-        assert_eq!(t.poll(&set(&["teams"])), (vec![], vec![]));
+    fn a_call_starts_after_two_polls_and_ends_once_quiet() {
+        let mut run = Run::new();
+        assert_eq!(run.poll(1, &["zoom"], &[], Captions::Unknown), (vec![], vec![]));
+        assert_eq!(run.poll(9, &["zoom"], &[], Captions::Unknown), (vec![("zoom", true)], vec![]));
+        assert_eq!(run.poll(POLLS_TO_END - 1, &[], &[], Captions::Unknown), (vec![], vec![]));
+        // Back before the end counts (a reload): still the same call.
+        assert_eq!(run.poll(1, &["zoom"], &[], Captions::Unknown), (vec![], vec![]));
+        assert_eq!(run.poll(POLLS_TO_END, &[], &[], Captions::Unknown), (vec![], vec!["zoom"]));
+        assert_eq!(run.poll(20, &[], &[], Captions::Unknown), (vec![], vec![]));
+    }
+
+    #[test]
+    fn muting_or_hiding_captions_does_not_end_a_call() {
+        let mut run = Run::new();
+        run.poll(5, &["browser"], &["browser"], Captions::Showing);
+        // Muted: the call still plays, or at least shows its captions.
+        assert_eq!(run.poll(60, &[], &["browser"], Captions::Unknown), (vec![], vec![]));
+        assert_eq!(run.poll(60, &[], &[], Captions::Showing), (vec![], vec![]));
+        // Captions turned off while muted.
+        let gone = Captions::GoneSince(run.now());
+        assert_eq!(run.poll(60, &[], &["browser"], gone), (vec![], vec![]));
+        // Then the call is left. It went on until now, so a recording that
+        // started after the mute is asked about.
+        let left = run.now();
+        assert_eq!(run.poll(POLLS_TO_END - 1, &[], &[], gone), (vec![], vec![]));
+        let last = Signals { now: left + POLL_EVERY * POLLS_TO_END, mic: set(&[]), sound: set(&[]), captions: gone };
+        assert_eq!(run.tracker.poll(&last), (vec![], vec![("browser", left)]));
+    }
+
+    #[test]
+    fn leaving_meet_ends_the_call_even_with_music_playing() {
+        let mut run = Run::new();
+        run.poll(5, &["browser"], &["browser"], Captions::Showing);
+        let gone = Captions::GoneSince(run.now() + Duration::from_secs(1));
+        assert_eq!(run.poll(POLLS_TO_END, &[], &["browser"], gone), (vec![], vec!["browser"]));
+        // Captions say nothing about another app's call.
+        run.poll(5, &["discord"], &["discord"], gone);
+        let gone = Captions::GoneSince(run.now());
+        assert_eq!(run.poll(60, &[], &["discord"], gone), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_new_call_is_seen_when_the_app_never_went_quiet() {
+        let mut run = Run::new();
+        run.poll(5, &["browser"], &["browser"], Captions::Unknown);
+        run.poll(20, &[], &["browser"], Captions::Unknown);
+        assert_eq!(run.poll(5, &["browser"], &["browser"], Captions::Unknown), (vec![], vec![]));
+        run.poll(100, &[], &["browser"], Captions::Unknown);
+        assert_eq!(run.poll(5, &["browser"], &["browser"], Captions::Unknown), (vec![("browser", false)], vec![]));
+
+        // Zoom's sound is the call itself, so it is still the same one.
+        let mut run = Run::new();
+        run.poll(5, &["zoom"], &["zoom"], Captions::Unknown);
+        run.poll(120, &[], &["zoom"], Captions::Unknown);
+        assert_eq!(run.poll(5, &["zoom"], &["zoom"], Captions::Unknown), (vec![], vec![]));
+    }
+
+    #[test]
+    fn asks_about_calls_that_went_on_during_the_recording() {
+        let start = Instant::now();
+        let (before, during) = (start - Duration::from_secs(5), start + Duration::from_secs(5));
+        // Started by hand.
+        assert!(should_ask("browser", during, None, Some(start), false));
+        assert!(!should_ask("browser", during, None, Some(start), true));
+        // The call was over before this recording began.
+        assert!(!should_ask("browser", before, None, Some(start), false));
+        // Started for a call: only that one.
+        assert!(should_ask("zoom", before, Some("zoom"), Some(start), false));
+        assert!(!should_ask("browser", during, Some("zoom"), Some(start), false));
+
+        ASKED.lock().unwrap().insert("browser".into(), 3);
+        assert!(asked_about("browser", 3));
+        assert!(!asked_about("zoom", 3));
+        assert!(!asked_about("browser", 4));
     }
 
     #[test]
@@ -414,10 +613,10 @@ mod tests {
 
     #[test]
     fn a_short_mic_use_never_counts_as_a_call() {
-        let mut t = Tracker::default();
-        t.poll(&set(&["slack"]));
+        let mut run = Run::new();
         for _ in 0..3 {
-            assert_eq!(t.poll(&set(&[])), (vec![], vec![]));
+            assert_eq!(run.poll(1, &["slack"], &[], Captions::Unknown), (vec![], vec![]));
+            assert_eq!(run.poll(3, &[], &[], Captions::Unknown), (vec![], vec![]));
         }
     }
 
