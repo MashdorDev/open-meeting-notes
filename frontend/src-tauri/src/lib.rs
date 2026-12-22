@@ -887,6 +887,7 @@ pub fn run() {
             call_hud::call_hud_prompt,
             call_hud::call_hud_fit,
             call_hud::call_hud_action,
+            call_hud::set_saving_recording,
             api::home::api_get_home_overview,
             api::get_meeting_speaker_guesses,
             api::dismiss_speaker_guess,

@@ -17,7 +17,7 @@
 //! microphone, but newer Windows 11 builds stopped updating it.)
 
 use crate::meeting_captions::Captions;
-use log::{info, warn};
+use log::info;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -197,6 +197,11 @@ fn speaker_users() -> Vec<String> {
     Vec::new()
 }
 
+/// Whether the call app is on the microphone at this moment.
+pub(crate) async fn on_microphone(key: &str) -> bool {
+    call_apps(tokio::task::spawn_blocking(microphone_users).await.unwrap_or_default()).contains(key)
+}
+
 fn call_apps(ids: Vec<String>) -> HashSet<&'static str> {
     ids.iter().filter_map(|id| classify(id)).map(|a| a.key).collect()
 }
@@ -286,20 +291,6 @@ fn within(a: Instant, b: Instant, limit: Duration) -> bool {
     a.saturating_duration_since(b).max(b.saturating_duration_since(a)) <= limit
 }
 
-/// Through the notification manager, so the user's notification consent
-/// and Do Not Disturb apply.
-async fn notify<R: Runtime>(app: &AppHandle<R>, title: &str, body: &str) {
-    use crate::notifications::commands::NotificationManagerState;
-    use crate::notifications::types::{Notification, NotificationType};
-    use tauri::Manager;
-    let state = app.state::<NotificationManagerState<R>>();
-    let manager = state.read().await;
-    let Some(manager) = manager.as_ref() else { return };
-    if let Err(e) = manager.show_notification(Notification::new(title, body, NotificationType::CallDetected)).await {
-        warn!("Call detection: notification failed: {}", e);
-    }
-}
-
 /// Which recording belongs to which call. Record (or auto-start) leaves a
 /// pending mark; the next recording to start within a short wait claims it
 /// by its session number. Only that call's end is then asked about. Without
@@ -317,9 +308,9 @@ static CALL_MARK: std::sync::Mutex<Option<CallMark>> = std::sync::Mutex::new(Non
 /// recording, so an old prompt never ends a later one.
 static ASKED: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
 
-/// How long a pending mark waits for its recording: Record reloads the page
-/// and the recording starts a few seconds later. A start after this is
-/// someone pressing record by hand.
+/// How long a pending mark waits for its recording, which starts a few seconds
+/// later while a model loads. A start after this is someone pressing record
+/// by hand.
 const MARK_WAITS_FOR_START: Duration = Duration::from_secs(20);
 
 fn current_session() -> u64 {
@@ -450,17 +441,14 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
                 // stop recording, so when in doubt only ask.
                 let auto_started = settings.auto_start && certain;
                 if auto_started {
-                    // The recording-started notification says it began.
-                    mark_pending(key.to_string());
-                    crate::tray::start_recording_from_detection(&app);
-                } else {
-                    notify(&app, "Call detected", &format!("{} is using your microphone. Open Meeting Notes to record it.", call_app.name)).await;
+                    crate::call_hud::start_recording(&app, key.to_string(), call_app.name.to_string());
                 }
                 let _ = app.emit("call-detected", CallEvent { key: key.into(), name: call_app.name.into(), auto_started });
             }
             for (key, last_sign) in ended {
                 let Some(call_app) = CALL_APPS.iter().find(|a| a.key == key) else { continue };
                 info!("Call detection: the {} call ended", call_app.name);
+                crate::call_hud::call_over(&app, key);
                 if recording && should_ask(key, last_sign, call_recording.as_deref(), recording_since, ignored(key) || on_a_call) {
                     info!("Call detection: asking whether to stop recording {}", session);
                     ASKED.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), session);
@@ -589,7 +577,7 @@ mod tests {
     fn a_mark_belongs_to_the_one_recording_that_started_for_it() {
         // Recording 4 is the user's, then Record marks the call.
         *CALL_MARK.lock().unwrap() = Some(CallMark::Pending { key: "zoom".into(), at: std::time::Instant::now(), after_session: 4 });
-        // Waiting for its recording (the page reloads first).
+        // Waiting for its recording.
         assert_eq!(mark_for_session(4, None), None);
         // Recording 5 starts for it.
         assert_eq!(mark_for_session(5, Some(std::time::Instant::now())).as_deref(), Some("zoom"));

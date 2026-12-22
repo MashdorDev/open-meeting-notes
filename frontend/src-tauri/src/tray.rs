@@ -139,12 +139,6 @@ pub(crate) async fn stop_recording_from_detection<R: Runtime>(app: AppHandle<R>)
     }
 }
 
-/// Call detection with auto-start on: start a recording, never stop one.
-pub(crate) fn start_recording_from_detection<R: Runtime>(app: &AppHandle<R>) {
-    focus_main_window(app);
-    start_recording_via_home(app);
-}
-
 fn pause_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     // Immediately show pausing state
     set_tray_state(app, RecordingState::Pausing);
