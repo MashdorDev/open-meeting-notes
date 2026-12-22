@@ -67,6 +67,12 @@ impl SpeakerClusterer {
         self.clusters.len()
     }
 
+    /// Segments joined into speakers so far. Every centroid move and every
+    /// new speaker adds one, so an equal count means the voices are the same.
+    pub fn segment_count(&self) -> usize {
+        self.clusters.iter().map(|c| c.count).sum()
+    }
+
     pub fn voiceprints(&self) -> Vec<Voiceprint> {
         self.clusters
             .iter()

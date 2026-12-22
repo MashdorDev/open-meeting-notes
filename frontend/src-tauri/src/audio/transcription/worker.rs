@@ -272,6 +272,8 @@ pub fn start_transcription_task<R: Runtime>(
                 let mut pending_pieces: VecDeque<AudioChunk> = VecDeque::new();
                 // Guessed names already sent to the live transcript.
                 let mut sent_guesses = std::collections::HashMap::new();
+                // How much had been heard when they were last worked out.
+                let mut guessed_at = 0;
 
                 loop {
                     let (chunk, is_piece) = match pending_pieces.pop_front() {
@@ -377,8 +379,7 @@ pub fn start_transcription_task<R: Runtime>(
                                     // at stop can move it back if that voice turns
                                     // out not to be the user.
                                     let own_voice = speaker_label.as_deref().is_some_and(|l| diarization.is_own_voice(l));
-                                    if speaker_label.is_some() {
-                                        let guesses = diarization.guesses();
+                                    if let Some(guesses) = diarization.guesses_if_changed(&mut guessed_at) {
                                         if guesses != sent_guesses {
                                             let _ = app_clone.emit("speaker-guesses", &guesses);
                                             sent_guesses = guesses;
@@ -478,6 +479,7 @@ pub fn start_transcription_task<R: Runtime>(
                 let mut tick = tokio::time::interval(Duration::from_secs(30));
                 tick.tick().await;
                 let mut folder = None;
+                let mut written = None;
                 loop {
                     tick.tick().await;
                     if folder.is_none() {
@@ -489,7 +491,7 @@ pub fn start_transcription_task<R: Runtime>(
                         continue;
                     }
                     let live = crate::diarization::voiceprints::LiveVoices { voices, own_voice: diarization.own_voice_labels() };
-                    if let Err(e) = crate::diarization::voiceprints::write_live_voices(folder, &live) {
+                    if let Err(e) = crate::diarization::voiceprints::update_live_voices(folder, live, &mut written) {
                         warn!("Failed to keep the voices heard so far: {}", e);
                     }
                 }

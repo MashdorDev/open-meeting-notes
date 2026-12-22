@@ -42,8 +42,19 @@ const MIN_LINES_FOR_OWN_VOICE: usize = 3;
 /// `change_windows` needs four windows to find a change.
 const MIN_SAMPLES_FOR_CHANGES: usize = CHANGE_WINDOW_SAMPLES + 3 * CHANGE_HOP_SAMPLES;
 
+/// Turns 16kHz audio into a voice embedding; tests stand in for the model.
+trait Embedder: Send {
+    fn compute(&mut self, samples_16k: &[f32]) -> Result<Vec<f32>, EmbeddingError>;
+}
+
+impl Embedder for EmbeddingExtractor {
+    fn compute(&mut self, samples_16k: &[f32]) -> Result<Vec<f32>, EmbeddingError> {
+        EmbeddingExtractor::compute(self, samples_16k)
+    }
+}
+
 pub struct DiarizationSession {
-    extractor: EmbeddingExtractor,
+    extractor: Box<dyn Embedder>,
     clusterer: SpeakerClusterer,
     /// The people already named in earlier meetings, loaded at start.
     profiles: Vec<VoiceProfile>,
@@ -67,14 +78,18 @@ pub struct FinishedSpeakers {
 
 impl DiarizationSession {
     pub fn new(embedding_model_path: &Path, profiles: Vec<VoiceProfile>) -> Result<Self, EmbeddingError> {
-        Ok(Self {
-            extractor: EmbeddingExtractor::new(embedding_model_path)?,
+        Ok(Self::with_extractor(Box::new(EmbeddingExtractor::new(embedding_model_path)?), profiles))
+    }
+
+    fn with_extractor(extractor: Box<dyn Embedder>, profiles: Vec<VoiceProfile>) -> Self {
+        Self {
+            extractor,
             clusterer: SpeakerClusterer::new(),
             profiles,
             lines: HashMap::new(),
             mic_voices: SpeakerClusterer::new(),
             own_profile: None,
-        })
+        }
     }
 
     pub fn set_own_profile(&mut self, profile: Option<OwnVoiceProfile>) {
@@ -248,6 +263,10 @@ impl DiarizationSession {
         }
         kept
     }
+}
+
+fn names_by_label(voices: Vec<Voiceprint>) -> HashMap<String, String> {
+    voices.into_iter().filter_map(|v| Some((v.label, v.name?))).collect()
 }
 
 /// 20 ms at 16 kHz: short enough to land between two words.
@@ -444,10 +463,22 @@ impl LiveDiarization {
 
     /// The guessed name of each voice that has one, by label.
     pub fn guesses(&self) -> HashMap<String, String> {
-        self.voiceprints()
-            .into_iter()
-            .filter_map(|v| Some((v.label, v.name?)))
-            .collect()
+        names_by_label(self.voiceprints())
+    }
+
+    /// `guesses`, or None when no voice changed since the call that set
+    /// `seen` (0 at first). A guess depends only on the voices and on the
+    /// profiles, which are loaded once per recording: line counts, the
+    /// user's own voice and names given meanwhile play no part.
+    pub fn guesses_if_changed(&self, seen: &mut usize) -> Option<HashMap<String, String>> {
+        let session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        let session = session.as_ref()?;
+        let heard = session.clusterer.segment_count();
+        if heard == *seen {
+            return None;
+        }
+        *seen = heard;
+        Some(names_by_label(session.voiceprints()))
     }
 
     /// Where the voice changes inside a 16kHz segment (see
@@ -470,6 +501,62 @@ impl LiveDiarization {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Takes the first two samples as the voice.
+    struct FakeEmbedder;
+
+    impl Embedder for FakeEmbedder {
+        fn compute(&mut self, samples_16k: &[f32]) -> Result<Vec<f32>, EmbeddingError> {
+            let norm = samples_16k[0].hypot(samples_16k[1]);
+            Ok(vec![samples_16k[0] / norm, samples_16k[1] / norm])
+        }
+    }
+
+    #[test]
+    fn guesses_are_worked_out_again_only_when_a_voice_changed() {
+        let profile = |name: &str, embedding| VoiceProfile { name: name.into(), embedding };
+        let profiles = vec![profile("Ana", vec![1.0, 0.0]), profile("Ben", vec![0.0, 1.0])];
+        let live = LiveDiarization::default();
+        let mut seen = 0;
+        assert_eq!(live.guesses_if_changed(&mut seen), None, "the model is not ready");
+        *live.session.lock().unwrap() = Some(DiarizationSession::with_extractor(Box::new(FakeEmbedder), profiles));
+
+        let line = |voice: [f32; 2], len: usize| {
+            let mut samples = vec![0.0; len];
+            samples[..2].copy_from_slice(&voice);
+            samples
+        };
+        let (ana, ben) = ([1.0, 0.1], [0.1, 1.0]);
+        let (long, short, tiny) = (MIN_SAMPLES_FOR_NEW_SPEAKER, MIN_SAMPLES_FOR_EMBEDDING, 100);
+        // (voice, length, whether it moves a voice)
+        let lines = [
+            (ana, tiny, false),
+            (ana, long, true),
+            (ana, short, false),
+            (ana, long, true),
+            (ana, long, true),
+            (ana, tiny, false),
+            (ben, long, true),
+            (ben, long, true),
+            (ben, short, false),
+            (ben, long, true),
+            ([1.0, 0.9], long, true),
+        ];
+        let mut latest = HashMap::new();
+        for (i, (voice, len, moves)) in lines.into_iter().enumerate() {
+            live.session.lock().unwrap().as_mut().unwrap().label_segment(&line(voice, len));
+            let changed = live.guesses_if_changed(&mut seen);
+            assert_eq!(changed.is_some(), moves, "line {}", i);
+            latest = changed.unwrap_or(latest);
+            assert_eq!(latest, live.guesses(), "line {}", i);
+        }
+        let both = HashMap::from([("Speaker 1".into(), "Ana".into()), ("Speaker 2".into(), "Ben".into())]);
+        assert_eq!(latest, both);
+
+        // The user's own mic never changes a guess.
+        live.session.lock().unwrap().as_mut().unwrap().learn_own_voice(&line(ana, long));
+        assert_eq!(live.guesses_if_changed(&mut seen), None);
+    }
 
     /// Replays a recorded meeting through the labeling, for tuning against
     /// an answer key: `cargo test --lib replay_meeting -- --ignored`.

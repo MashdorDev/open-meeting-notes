@@ -343,10 +343,11 @@ pub fn read_voiceprints(folder: &Path) -> std::io::Result<Vec<Voiceprint>> {
     }
 }
 
-/// The voices of a recording still running, rewritten every 30 s. A clean
-/// stop deletes it. When the app dies mid-meeting, recovery turns it into
-/// the files a clean stop writes, so the one-line voices still fold away
-/// (a crash on 2026-11-30 left 9 labels for 3 people on the call).
+/// The voices of a recording still running, checked every 30 s and rewritten
+/// when they changed. A clean stop deletes it. When the app dies mid-meeting,
+/// recovery turns it into the files a clean stop writes, so the one-line
+/// voices still fold away (a crash on 2026-11-30 left 9 labels for 3 people
+/// on the call).
 pub const LIVE_VOICES_FILE: &str = "speakers-live.json";
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -360,6 +361,17 @@ pub fn write_live_voices(folder: &Path, live: &LiveVoices) -> std::io::Result<()
     let temp = folder.join(format!(".{}.tmp", LIVE_VOICES_FILE));
     std::fs::write(&temp, serde_json::to_vec(live)?)?;
     std::fs::rename(&temp, folder.join(LIVE_VOICES_FILE))
+}
+
+/// Writes `live` unless the file already holds it. `written` is what the
+/// last successful write saved, so a failed one is tried again next time.
+pub fn update_live_voices(folder: &Path, live: LiveVoices, written: &mut Option<LiveVoices>) -> std::io::Result<()> {
+    if written.as_ref() == Some(&live) && folder.join(LIVE_VOICES_FILE).exists() {
+        return Ok(());
+    }
+    write_live_voices(folder, &live)?;
+    *written = Some(live);
+    Ok(())
 }
 
 pub fn remove_live_voices(folder: &Path) {
@@ -398,6 +410,41 @@ pub fn finish_live_voices(folder: &Path) -> std::io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_voices_are_written_only_when_changed_and_retried_after_a_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("meeting");
+        let file = folder.join(LIVE_VOICES_FILE);
+        let live = |lines, own: &[&str]| LiveVoices {
+            voices: vec![Voiceprint { lines, ..voice("Speaker 1", 3, vec![1.0, 0.0]) }],
+            own_voice: own.iter().map(|l| l.to_string()).collect(),
+        };
+        let on_disk = || serde_json::from_slice::<LiveVoices>(&std::fs::read(&file).unwrap()).unwrap();
+        let mut written = None;
+
+        // The folder is missing, so the write fails; the same voices land later.
+        assert!(update_live_voices(&folder, live(3, &[]), &mut written).is_err());
+        std::fs::create_dir(&folder).unwrap();
+        update_live_voices(&folder, live(3, &[]), &mut written).unwrap();
+        assert_eq!(on_disk(), live(3, &[]));
+
+        // Unchanged: a marker put in the file survives.
+        std::fs::write(&file, b"marker").unwrap();
+        update_live_voices(&folder, live(3, &[]), &mut written).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"marker");
+
+        // A line more, or a voice found to be the user's, is written.
+        update_live_voices(&folder, live(4, &[]), &mut written).unwrap();
+        assert_eq!(on_disk(), live(4, &[]));
+        update_live_voices(&folder, live(4, &["Speaker 1"]), &mut written).unwrap();
+        assert_eq!(on_disk(), live(4, &["Speaker 1"]));
+
+        // A file someone removed comes back.
+        std::fs::remove_file(&file).unwrap();
+        update_live_voices(&folder, live(4, &["Speaker 1"]), &mut written).unwrap();
+        assert_eq!(on_disk(), live(4, &["Speaker 1"]));
+    }
 
     #[test]
     fn recovery_folds_the_voices_saved_while_recording() {
