@@ -365,7 +365,7 @@ pub async fn api_get_summary<R: Runtime>(
     );
     let pool = state.db_manager.pool();
 
-    match SummaryProcessesRepository::get_summary_data_for_meeting(pool, &meeting_id).await {
+    match SummaryProcessesRepository::get_summary_data(pool, &meeting_id).await {
         Ok(Some(process)) => {
             let mut status = process.status.to_lowercase();
             let mut error = process.error;

@@ -73,18 +73,6 @@ impl SummaryProcessesRepository {
         Ok(true)
     }
 
-    pub async fn get_summary_data_for_meeting(
-        pool: &SqlitePool,
-        meeting_id: &str,
-    ) -> Result<Option<SummaryProcess>, sqlx::Error> {
-        sqlx::query_as::<_, SummaryProcess>(
-            "SELECT p.* FROM summary_processes p JOIN transcript_chunks t ON p.meeting_id = t.meeting_id WHERE p.meeting_id = ?",
-        )
-        .bind(meeting_id)
-        .fetch_optional(pool)
-        .await
-    }
-
     pub async fn create_or_reset_process(
         pool: &SqlitePool,
         meeting_id: &str,
@@ -361,5 +349,29 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "PENDING");
+    }
+
+    // Sync copies summary_processes but not transcript_chunks.
+    #[tokio::test]
+    async fn summary_without_a_transcript_chunk_row_is_readable() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('synced', 'Synced', ?1, ?1)")
+            .bind(Utc::now())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let result = r#"{"markdown":"synced"}"#;
+        seed_pending(&pool, "synced", Utc::now(), Some(result), None).await;
+
+        let summary = SummaryProcessesRepository::get_summary_data(&pool, "synced")
+            .await
+            .unwrap()
+            .expect("summary row");
+        assert_eq!(summary.result.as_deref(), Some(result));
     }
 }
