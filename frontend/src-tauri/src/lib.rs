@@ -37,6 +37,7 @@ pub(crate) use perf_trace;
 
 // Declare audio module
 pub mod call_detect;
+pub mod call_hud;
 #[cfg(windows)]
 mod windows_process;
 pub mod analytics;
@@ -638,6 +639,7 @@ pub fn run() {
             };
             log::info!("Application setup complete");
 
+            call_hud::init(_app.handle());
             call_detect::start(_app.handle().clone());
 
             // Initialize system tray
@@ -882,6 +884,9 @@ pub fn run() {
             call_detect::list_call_apps,
             call_detect::mark_recording_for_call,
             call_detect::stop_recording_for_call,
+            call_hud::call_hud_prompt,
+            call_hud::call_hud_fit,
+            call_hud::call_hud_action,
             api::home::api_get_home_overview,
             api::get_meeting_speaker_guesses,
             api::dismiss_speaker_guess,

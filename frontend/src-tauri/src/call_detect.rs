@@ -154,7 +154,7 @@ pub fn list_call_apps() -> Vec<CallApplication> {
     CALL_APPS.iter().map(|a| CallApplication { key: a.key.into(), name: a.name.into() }).collect()
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallEvent {
     pub key: String,
     pub name: String,

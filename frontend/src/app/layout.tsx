@@ -140,9 +140,9 @@ export default function RootLayout({
     };
   }, [showOnboarding]);
 
-  // Call detection (call_detect.rs): a call app started or stopped using the
-  // microphone. The notification reaches the user outside the app; these
-  // toasts carry the actions inside it.
+  // Call detection (call_detect.rs): a call app started using the microphone.
+  // The notification reaches the user outside the app; this toast carries the
+  // action inside it. The end of a call has its own window (call_hud.rs).
   useEffect(() => {
     type CallEvent = { key: string; name: string; auto_started: boolean };
     const started = listen<CallEvent>('call-detected', ({ payload }) => {
@@ -171,23 +171,8 @@ export default function RootLayout({
         },
       });
     });
-    const ended = listen<CallEvent>('call-ended', ({ payload }) => {
-      toast(`${payload.name} stopped using your microphone`, {
-        description: 'Stop recording?',
-        duration: 60_000,
-        action: {
-          label: 'Stop',
-          onClick: () => {
-            invoke<boolean>('stop_recording_for_call', { key: payload.key })
-              .then(stopped => { if (!stopped) toast('No recording of this call to stop'); })
-              .catch(error => console.error('Stop failed:', error));
-          },
-        },
-      });
-    });
     return () => {
       started.then(fn => fn());
-      ended.then(fn => fn());
     };
   }, [showOnboarding]);
 

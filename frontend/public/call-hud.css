@@ -1,0 +1,101 @@
+/* The call prompt window (src-tauri/src/call_hud.rs). Colors are the app's
+   card, border and button colors from globals.css. */
+:root {
+  --card: #fff;
+  --text: #0a0a0a;
+  --muted: #525252;
+  --border: #e5e5e5;
+  --button: #f5f5f5;
+  --button-hover: #e5e5e5;
+  --main: #171717;
+  --main-hover: #404040;
+  --main-text: #fafafa;
+}
+
+.dark {
+  color-scheme: dark;
+  --card: #18181b;
+  --text: #fafafa;
+  --muted: #a1a1aa;
+  --border: #3f3f46;
+  --button: #27272a;
+  --button-hover: #3f3f46;
+  --main: #fafafa;
+  --main-hover: #d4d4d8;
+  --main-text: #171717;
+}
+
+html,
+body {
+  margin: 0;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+/* The margin leaves room for the shadow inside the transparent window. */
+main {
+  margin: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 3px 10px rgb(0 0 0 / 0.22);
+  font: 14px/20px system-ui, sans-serif;
+}
+
+h1 {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+#buttons {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+p:empty,
+#buttons:empty {
+  display: none;
+}
+
+button {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--button);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+button:hover {
+  background: var(--button-hover);
+}
+
+button.main {
+  background: var(--main);
+  color: var(--main-text);
+}
+
+button.main:hover {
+  background: var(--main-hover);
+}
+
+button:disabled {
+  opacity: 0.6;
+}
