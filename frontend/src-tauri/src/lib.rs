@@ -37,6 +37,8 @@ pub(crate) use perf_trace;
 
 // Declare audio module
 pub mod call_detect;
+#[cfg(windows)]
+mod windows_process;
 pub mod analytics;
 pub mod api;
 pub mod audio;

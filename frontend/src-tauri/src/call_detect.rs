@@ -4,9 +4,10 @@
 //! they capture.
 //!
 //! macOS 14+ lists the audio clients and whether each is taking input
-//! (Core Audio process objects, by bundle id). Windows keeps the apps using
-//! the microphone in the CapabilityAccessManager consent store: an entry
-//! whose last stop time is 0 is in use right now.
+//! (Core Audio process objects, by bundle id). Windows lists the audio
+//! sessions of each microphone with their process and whether they are
+//! running. (Its consent store in the registry also names the apps using the
+//! microphone, but newer Windows 11 builds stopped updating it.)
 
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,11 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Runtime};
 use tauri_plugin_store::StoreExt;
+
+#[cfg(windows)]
+mod wasapi;
+#[cfg(windows)]
+use wasapi::microphone_users;
 
 const POLL_EVERY: Duration = Duration::from_secs(3);
 /// Polls in a row an app must hold the microphone before it counts as a
@@ -48,7 +54,7 @@ pub const CALL_APPS: &[CallApp] = &[
     CallApp { key: "discord", name: "Discord", mac: &["com.hnc.Discord"], windows: &["discord.exe"] },
     CallApp { key: "webex", name: "Webex", mac: &["Cisco-Systems.Spark", "com.webex."], windows: &["webexmta.exe", "ciscocollabhost.exe"] },
     CallApp { key: "facetime", name: "FaceTime", mac: &["com.apple.FaceTime"], windows: &[] },
-    CallApp { key: "whatsapp", name: "WhatsApp", mac: &["net.whatsapp.WhatsApp", "desktop.WhatsApp"], windows: &["whatsapp.exe"] },
+    CallApp { key: "whatsapp", name: "WhatsApp", mac: &["net.whatsapp.WhatsApp", "desktop.WhatsApp"], windows: &["whatsapp.exe", "whatsapp.root.exe"] },
     CallApp {
         key: "browser",
         name: "A browser call (Meet or another web call)",
@@ -78,7 +84,7 @@ pub fn classify(id: &str) -> Option<&'static CallApp> {
     let lower = id.to_ascii_lowercase();
     CALL_APPS.iter().find(|app| {
         if cfg!(target_os = "windows") {
-            app.windows.iter().any(|exe| lower.ends_with(exe))
+            app.windows.contains(&lower.as_str())
         } else {
             matches(app.mac, id)
         }
@@ -153,55 +159,6 @@ fn microphone_users() -> Vec<String> {
         .filter(|p| p.pid().map_or(true, |pid| pid != me))
         .filter_map(|p| p.bundle_id().ok().map(|id| id.to_string()))
         .collect()
-}
-
-#[cfg(target_os = "windows")]
-fn microphone_users() -> Vec<String> {
-    use winreg::enums::HKEY_CURRENT_USER;
-    use winreg::RegKey;
-    const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
-    let me = std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "#").to_ascii_lowercase());
-    // FILETIME (100 ns since 1601) of 12 hours ago. Windows leaves the stop
-    // time at 0 when an app crashes holding the microphone, so an entry that
-    // "started" long ago is a leftover, not a call.
-    const FILETIME_UNIX_OFFSET: u64 = 116_444_736_000_000_000;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64 / 100 + FILETIME_UNIX_OFFSET)
-        .unwrap_or(0);
-    let recent = now.saturating_sub(12 * 3600 * 10_000_000);
-    let in_use = |key: &RegKey| key.get_value::<u64, _>("LastUsedTimeStop").map_or(false, |stop| stop == 0)
-        && key.get_value::<u64, _>("LastUsedTimeStart").map_or(false, |start| start > recent);
-    let mut users = Vec::new();
-    let Ok(root) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(STORE) else { return users };
-    // Store apps sit directly under the key; desktop apps under NonPackaged,
-    // named by their path with '\' written as '#'.
-    for name in root.enum_keys().flatten() {
-        if name == "NonPackaged" {
-            if let Ok(non_packaged) = root.open_subkey(&name) {
-                for exe in non_packaged.enum_keys().flatten() {
-                    let lower = exe.to_ascii_lowercase();
-                    if Some(&lower) == me.as_ref() {
-                        continue;
-                    }
-                    if non_packaged.open_subkey(&exe).is_ok_and(|k| in_use(&k)) {
-                        users.push(lower.replace('#', "\\"));
-                    }
-                }
-            }
-        } else if root.open_subkey(&name).is_ok_and(|k| in_use(&k)) {
-            // Packaged apps (new Teams: "MSTeams_8wekyb3d8bbwe") map by name.
-            let lower = name.to_ascii_lowercase();
-            if lower.starts_with("msteams") {
-                users.push("ms-teams.exe".into());
-            } else if lower.contains("whatsapp") {
-                users.push("whatsapp.exe".into());
-            }
-        }
-    }
-    users
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -374,10 +331,14 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
             let call_recording = if recording { recording_for_call() } else { None };
             for key in started {
                 let Some(call_app) = CALL_APPS.iter().find(|a| a.key == key) else { continue };
+                info!(
+                    "Call detection: {} started using the microphone{}",
+                    call_app.name,
+                    if recording { " (already recording)" } else { "" }
+                );
                 if recording || settings.ignored_apps.iter().any(|k| k == key) || !onboarding_done(&app).await {
                     continue;
                 }
-                info!("Call detection: {} started using the microphone", call_app.name);
                 let auto_started = settings.auto_start;
                 if auto_started {
                     // The recording-started notification says it began.
@@ -472,7 +433,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod live {
     /// Lists the apps taking microphone input right now:
     ///   cargo test --lib call_detect::live -- --ignored --nocapture
@@ -480,5 +441,27 @@ mod live {
     #[ignore]
     fn print_microphone_users() {
         println!("microphone users: {:?}", super::microphone_users());
+    }
+
+    /// The watcher polls for as long as the app runs, so a poll must be cheap
+    /// and leave no handles or memory behind.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn polling_is_cheap_and_leaks_nothing() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let usage = || {
+            let mut handles = 0;
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles) }.unwrap();
+            (handles, memory_stats::memory_stats().unwrap().virtual_mem / 1024)
+        };
+        for round in 0..5 {
+            let started = std::time::Instant::now();
+            for _ in 0..500 {
+                super::microphone_users();
+            }
+            let (handles, kib) = usage();
+            println!("round {round}: {:?} per poll, {handles} handles, {kib} KiB", started.elapsed() / 500);
+        }
     }
 }

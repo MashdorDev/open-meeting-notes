@@ -2,10 +2,7 @@
 
 use super::{capture, parse_caption_texts, CaptionPiece, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 
@@ -49,16 +46,7 @@ pub fn run(stop: &AtomicBool) -> Vec<CaptionPiece> {
 /// Whether the window belongs to one of the browsers in `BROWSER_PROGRAMS`.
 unsafe fn is_browser(window: &IUIAutomationElement) -> bool {
     let Ok(pid) = window.CurrentProcessId() else { return false };
-    let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) else { return false };
-    let mut path = [0u16; 1024];
-    let mut len = path.len() as u32;
-    let read = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len);
-    let _ = CloseHandle(process);
-    if read.is_err() {
-        return false;
-    }
-    let path = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
-    BROWSER_PROGRAMS.contains(&path.rsplit('\\').next().unwrap_or(""))
+    crate::windows_process::exe_name(pid as u32).is_some_and(|exe| BROWSER_PROGRAMS.contains(&exe.as_str()))
 }
 
 /// The top-level window that holds keyboard focus, if any.
