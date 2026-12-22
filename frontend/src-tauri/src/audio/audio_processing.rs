@@ -40,10 +40,18 @@ pub fn create_meeting_folder(
     let timestamp = Utc::now().format("%Y-%m-%d_%H-%M").to_string();
     let sanitized_name = sanitize_filename(meeting_name);
     let folder_name = format!("{}_{}", sanitized_name, timestamp);
-    let meeting_folder = base_path.join(folder_name);
+    std::fs::create_dir_all(base_path)?;
 
-    // Create main meeting folder
-    std::fs::create_dir_all(&meeting_folder)?;
+    // A second meeting with this name in the same minute gets its own folder
+    let mut meeting_folder = base_path.join(&folder_name);
+    let mut number = 2;
+    while let Err(e) = std::fs::create_dir(&meeting_folder) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e.into());
+        }
+        meeting_folder = base_path.join(format!("{}_{}", folder_name, number));
+        number += 1;
+    }
 
     // Only create .checkpoints subdirectory if requested (when auto_save is true)
     if create_checkpoints_dir {
@@ -747,3 +755,24 @@ pub fn write_transcript_json_to_file(
     Ok(file_path.to_string_lossy().to_string())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meetings_with_the_same_name_get_their_own_folders() {
+        let base = tempfile::tempdir().unwrap();
+        // Not created yet, as on a first recording
+        let recordings = base.path().join("recordings");
+
+        let folders: Vec<_> = (0..3)
+            .map(|_| create_meeting_folder(&recordings, "Weekly", true).unwrap())
+            .collect();
+
+        for (i, folder) in folders.iter().enumerate() {
+            assert!(folder.join(".checkpoints").is_dir());
+            assert!(!folders[..i].contains(folder));
+        }
+    }
+}
