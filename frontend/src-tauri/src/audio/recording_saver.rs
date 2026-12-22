@@ -154,8 +154,8 @@ enum Journal {
     Good,
     /// A line failed to be written: the next one brings all of them.
     Behind,
-    /// The folder does not answer: nothing more is written to it.
-    Stalled,
+    /// A write does not come back: nothing more is written until it does.
+    Stalled(std::sync::mpsc::Receiver<Result<()>>),
 }
 
 /// New recording saver using incremental saving strategy
@@ -247,10 +247,13 @@ impl RecordingSaver {
     fn append_to_journal(&self, segment: TranscriptSegment) {
         let mut journal = self.journal.lock().unwrap();
         let Some(folder) = self.get_meeting_folder() else { return };
-        let segments = match *journal {
+        let segments = match &*journal {
             Journal::Good => vec![segment],
             Journal::Behind => self.get_transcript_segments(),
-            Journal::Stalled => return,
+            Journal::Stalled(pending) => match pending.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                _ => self.get_transcript_segments(),
+            },
         };
         // On its own thread: the caller holds the recording manager, which a
         // dead network share must not block.
@@ -264,7 +267,7 @@ impl RecordingSaver {
             }
             Err(_) => {
                 warn!("The transcript journal does not answer");
-                Journal::Stalled
+                Journal::Stalled(result)
             }
         };
     }
@@ -816,7 +819,13 @@ mod journal_tests {
         saver.add_transcript_segment(line(1, "one", None));
         std::fs::create_dir(&folder).unwrap();
         saver.add_transcript_segment(line(2, "two", None));
-        assert_eq!(rebuild_transcripts_from_journal(&folder).unwrap(), Some(2));
+        // A slow write came back: the line skipped meanwhile is written too.
+        let (done, pending) = std::sync::mpsc::channel();
+        *saver.journal.lock().unwrap() = Journal::Stalled(pending);
+        saver.add_transcript_segment(line(3, "three", None));
+        done.send(Ok(())).unwrap();
+        saver.add_transcript_segment(line(4, "four", None));
+        assert_eq!(rebuild_transcripts_from_journal(&folder).unwrap(), Some(4));
     }
 }
 
