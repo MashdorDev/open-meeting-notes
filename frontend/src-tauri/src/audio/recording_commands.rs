@@ -148,6 +148,7 @@ fn finalize_recording_start() {
     IS_RECORDING.store(true, Ordering::SeqCst);
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
+    crate::meeting_captions::start();
 }
 
 // Global recording manager and transcription task to keep them alive during recording
@@ -947,6 +948,18 @@ async fn stop_recording_for_session<R: Runtime>(
     };
 
     let (stop_result, manager_for_cleanup) = stop_result;
+    // Now, not after the transcript drains: whatever is said in the call
+    // after Stop is not part of this meeting.
+    let captions = crate::meeting_captions::stop().await;
+    // Written before the stop result is checked, so a meeting recovered after
+    // a failed stop still has them.
+    let captions_folder = manager_for_cleanup.as_ref().and_then(|m| m.get_meeting_folder());
+    if let (Some(folder), false) = (&captions_folder, captions.is_empty()) {
+        match crate::meeting_captions::write_captions(folder, &captions) {
+            Ok(()) => info!("Saved {} caption pieces with the meeting", captions.len()),
+            Err(e) => warn!("Failed to save meeting captions: {}", e),
+        }
+    }
 
     match stop_result {
         Ok(_) => {
@@ -1402,6 +1415,7 @@ pub async fn pause_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
     if let Some(manager) = manager_guard.as_ref() {
         manager.pause_recording().map_err(|e| e.to_string())?;
+        crate::meeting_captions::set_paused(true);
 
         // Emit pause event to frontend
         app.emit(
@@ -1436,6 +1450,7 @@ pub async fn resume_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
     if let Some(manager) = manager_guard.as_ref() {
         manager.resume_recording().map_err(|e| e.to_string())?;
+        crate::meeting_captions::set_paused(false);
 
         // Emit resume event to frontend
         app.emit(
