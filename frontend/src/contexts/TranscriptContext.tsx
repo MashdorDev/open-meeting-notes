@@ -378,8 +378,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   // This fixes the issue where reloading during active recording causes state desync
   useEffect(() => {
     const syncFromBackend = async () => {
-      // If recording is active and we have no local transcripts, sync from backend
-      if (recordingState.isRecording && transcripts.length === 0) {
+      // Runs even when there are local transcripts: after a reload, a live
+      // segment can land before isRecording turns true.
+      if (recordingState.isRecording) {
         try {
           console.log('[Reload Sync] Recording active after reload, syncing transcript history...');
 

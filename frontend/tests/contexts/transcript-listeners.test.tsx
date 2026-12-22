@@ -113,3 +113,16 @@ test('reload sync keeps a segment that lands while history is loading', async ()
   await settle();
   expect(shown()).toEqual([0, 1, 2]);
 });
+
+test('reload sync fetches history when a segment lands before isRecording is true', async () => {
+  history = async () => [0, 1].map(n => ({ id: `seg_${n}`, text: `line ${n}`, sequence_id: n, audio_start_time: n }));
+  await act(async () => { renderer = create(tree()); });
+  await settle();
+  await act(async () => { emit('transcript-update', segment(2)); });
+  await settle();
+  expect(shown()).toEqual([2]);
+  isRecording = true;
+  await act(async () => { renderer!.update(tree()); });
+  await settle();
+  expect(shown()).toEqual([0, 1, 2]);
+});
