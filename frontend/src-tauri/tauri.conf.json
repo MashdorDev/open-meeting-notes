@@ -19,6 +19,27 @@
                 "resizable": true,
                 "fullscreen": false,
                 "decorations": true
+            },
+            {
+                "label": "call-hud",
+                "create": false,
+                "url": "call-hud.html",
+                "title": "Call recording",
+                "width": 340,
+                "height": 120,
+                "visible": false,
+                "focus": false,
+                "focusable": false,
+                "resizable": false,
+                "maximizable": false,
+                "minimizable": false,
+                "decorations": false,
+                "transparent": true,
+                "shadow": false,
+                "alwaysOnTop": true,
+                "skipTaskbar": true,
+                "visibleOnAllWorkspaces": true,
+                "acceptFirstMouse": true
             }
         ],
         "macOSPrivateApi": true,

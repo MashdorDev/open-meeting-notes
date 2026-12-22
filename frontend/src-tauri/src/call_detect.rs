@@ -154,7 +154,7 @@ pub fn list_call_apps() -> Vec<CallApplication> {
     CALL_APPS.iter().map(|a| CallApplication { key: a.key.into(), name: a.name.into() }).collect()
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallEvent {
     pub key: String,
     pub name: String,
@@ -442,6 +442,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
                     call_app.name,
                     if recording { " (already recording)" } else { "" }
                 );
+                crate::call_hud::call_restarted(&app, key);
                 if recording || ignored(key) || !onboarding_done(&app).await {
                     continue;
                 }

@@ -133,7 +133,9 @@ fn start_recording_via_home<R: Runtime>(app: &AppHandle<R>) {
 /// call. The main window stays as it is.
 pub(crate) async fn stop_recording_from_detection<R: Runtime>(app: AppHandle<R>) {
     if crate::is_recording() {
-        let _ = stop_and_save(&app).await;
+        if let Err(e) = stop_and_save(&app).await {
+            crate::call_hud::show_failure(&app, "The recording was not stopped", &e);
+        }
     }
 }
 
