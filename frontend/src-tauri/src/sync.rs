@@ -277,6 +277,14 @@ pub fn spawn_loop<R: Runtime>(app: AppHandle<R>) {
     });
 }
 
+/// Syncs now, or does nothing when sync is off.
+pub(crate) async fn sync_if_set<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    if !load_config(app).is_set() {
+        return Ok(());
+    }
+    run(app).await.map(|_| ())
+}
+
 async fn run<R: Runtime>(app: &AppHandle<R>) -> Result<SyncCounts, String> {
     let config = load_config(app);
     if !config.is_set() {
