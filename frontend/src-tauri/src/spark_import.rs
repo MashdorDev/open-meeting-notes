@@ -17,7 +17,7 @@ use tauri::{AppHandle, Manager, Runtime};
 use crate::audio::audio_processing::create_meeting_folder;
 use crate::audio::common::{create_transcript_segments, write_transcripts_json};
 use crate::audio::import::create_meeting_with_transcripts;
-use crate::audio::recording_preferences::get_default_recordings_folder;
+use crate::audio::recording_preferences::recordings_folder;
 use crate::database::repositories::summary::SummaryProcessesRepository;
 use crate::database::repositories::transcript_chunk::TranscriptChunksRepository;
 use crate::state::AppState;
@@ -309,7 +309,7 @@ async fn import_meeting<R: Runtime>(app: &AppHandle<R>, spark_id: i64) -> Result
     // 80 characters keep a Hebrew title under the 255-byte limit on folder names.
     let short_title: String = meeting.title.chars().take(80).collect();
     let folder_name = format!("{} spark-{spark_id}", short_title.trim());
-    let folder = create_meeting_folder(&get_default_recordings_folder(), &folder_name, false)?;
+    let folder = create_meeting_folder(&recordings_folder(app).await, &folder_name, false)?;
     if let Err(e) = create_meeting_with_transcripts(
         pool,
         &meeting_id,

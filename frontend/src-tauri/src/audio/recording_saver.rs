@@ -140,6 +140,7 @@ pub struct RecordingSaver {
     incremental_saver: Option<Arc<AsyncMutex<IncrementalAudioSaver>>>,
     meeting_folder: Option<PathBuf>,
     meeting_name: Option<String>,
+    save_folder: Option<PathBuf>,
     metadata: Option<MeetingMetadata>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     is_saving: Arc<Mutex<bool>>,
@@ -151,6 +152,7 @@ impl RecordingSaver {
             incremental_saver: None,
             meeting_folder: None,
             meeting_name: None,
+            save_folder: None,
             metadata: None,
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
@@ -160,6 +162,11 @@ impl RecordingSaver {
     /// Set the meeting name for this recording session
     pub fn set_meeting_name(&mut self, name: Option<String>) {
         self.meeting_name = name;
+    }
+
+    /// Set the folder the meeting folder is made in; the default when not set
+    pub fn set_save_folder(&mut self, folder: PathBuf) {
+        self.save_folder = Some(folder);
     }
 
     /// Set device information in metadata
@@ -345,8 +352,8 @@ impl RecordingSaver {
     /// * `meeting_name` - Name of the meeting
     /// * `create_checkpoints` - Whether to create .checkpoints/ directory and IncrementalAudioSaver
     fn initialize_meeting_folder(&mut self, meeting_name: &str, create_checkpoints: bool) -> Result<()> {
-        // Load preferences to get base recordings folder
-        let base_folder = super::recording_preferences::get_default_recordings_folder();
+        let base_folder = self.save_folder.clone()
+            .unwrap_or_else(super::recording_preferences::get_default_recordings_folder);
 
         // Create meeting folder structure (with or without .checkpoints/ subdirectory)
         let meeting_folder = create_meeting_folder(&base_folder, meeting_name, create_checkpoints)?;
@@ -636,6 +643,17 @@ mod journal_tests {
         assert_eq!(lines[1].speaker_label.as_deref(), Some("Speaker 2"));
         assert!(!dir.path().join(JOURNAL_FILE).exists());
         assert_eq!(rebuild_transcripts_from_journal(dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn the_meeting_folder_is_made_in_the_save_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver::new();
+        saver.set_save_folder(dir.path().to_path_buf());
+        saver.initialize_meeting_folder("Team standup", true).unwrap();
+        let folder = saver.get_meeting_folder().unwrap();
+        assert_eq!(folder.parent(), Some(dir.path()));
+        assert!(folder.join("metadata.json").exists() && folder.join(".checkpoints").exists());
     }
 
     #[test]

@@ -248,6 +248,18 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     return () => { cancelled = true; unlisten?.(); };
   }, []);
 
+  // Stays until closed: a recording can start with nobody looking at the window.
+  useEffect(() => {
+    const unlisten = listen<{ chosen: string; used: string }>('recordings-folder-fallback', ({ payload }) => {
+      toast.warning('Your recordings folder cannot be used', {
+        id: 'recordings-folder-fallback',
+        description: `${payload.chosen} is missing or read-only. New meetings are saved in ${payload.used} instead.`,
+        duration: Infinity,
+      });
+    });
+    return () => { unlisten.then(fn => fn()).catch(console.error); };
+  }, []);
+
   /**
    * Global mic hot-swap UI feedback.
    *

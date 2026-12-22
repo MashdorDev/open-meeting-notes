@@ -162,6 +162,24 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       await invoke('open_recordings_folder');
     } catch (error) {
       console.error('Failed to open recordings folder:', error);
+      toast.error('Could not open the recordings folder', { description: String(error) });
+    }
+  };
+
+  const handleChangeFolder = async () => {
+    try {
+      const folder = await invoke<string | null>('select_recording_folder');
+      if (!folder) return;
+      // Read again: something else can change while the dialog is open.
+      const current = await invoke<RecordingPreferences>('get_recording_preferences');
+      const newPreferences = { ...current, save_folder: folder };
+      await invoke('set_recording_preferences', { preferences: newPreferences });
+      setPreferences(newPreferences);
+      onSave?.(newPreferences);
+      toast.success('New recordings will be saved here', { description: folder });
+    } catch (error) {
+      console.error('Failed to change the recordings folder:', error);
+      toast.error('Could not change the recordings folder', { description: String(error) });
     }
   };
 
@@ -248,13 +266,22 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
             <div className="text-sm text-gray-600 mb-3 break-all">
               {preferences.save_folder || 'Default folder'}
             </div>
-            <button
-              onClick={handleOpenFolder}
-              className="flex items-center gap-2 px-3 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-50 transition-colors"
-            >
-              <FolderOpen className="w-4 h-4" />
-              Open Folder
-            </button>
+            <div className="flex gap-2">
+              <button
+                onClick={handleOpenFolder}
+                className="flex items-center gap-2 px-3 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-50 transition-colors"
+              >
+                <FolderOpen className="w-4 h-4" />
+                Open Folder
+              </button>
+              <button
+                onClick={handleChangeFolder}
+                disabled={saving}
+                className="px-3 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-50 transition-colors disabled:opacity-50"
+              >
+                Change Folder
+              </button>
+            </div>
           </div>
 
           <div className="p-4 border rounded-lg bg-blue-50">
