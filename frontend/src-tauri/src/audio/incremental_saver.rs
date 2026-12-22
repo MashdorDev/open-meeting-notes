@@ -342,7 +342,12 @@ async fn restore_earlier_parts(checkpoints_dir: &Path) -> Result<()> {
             }
         }
         missing += 1;
-        encode_single_audio(bytemuck::cast_slice(&vec![0f32; samples]), SAMPLE_RATE, 1, &target)?;
+        // A run before this one may have copied it.
+        if !target.exists() {
+            let silence = checkpoints_dir.join("silence.tmp");
+            encode_single_audio(bytemuck::cast_slice(&vec![0f32; samples]), SAMPLE_RATE, 1, &silence)?;
+            std::fs::rename(&silence, &target)?;
+        }
     }
     if missing > 0 {
         warn!("{} earlier parts of the recording are missing and are silent in the audio", missing);

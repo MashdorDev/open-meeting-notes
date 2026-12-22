@@ -276,9 +276,10 @@ impl RecordingSaver {
         let Some(folder) = self.get_meeting_folder() else { return };
         for _ in 0..2 {
             let (saver, folder) = (self.clone(), folder.clone());
-            let written = timed(Duration::from_secs(5), move || match saver.metadata.lock().unwrap().clone() {
-                Some(metadata) => saver.write_metadata(&folder, &metadata),
-                None => Ok(()),
+            let written = timed(Duration::from_secs(5), move || {
+                // Not held during the write, which can hang.
+                let metadata = saver.metadata.lock().unwrap().clone();
+                metadata.map_or(Ok(()), |m| saver.write_metadata(&folder, &m))
             }).await;
             let Err(e) = written else { return };
             warn!("Cannot write to the meeting folder: {}", e);
