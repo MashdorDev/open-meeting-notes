@@ -183,11 +183,13 @@ pub async fn start_retranscription<R: Runtime>(
     match &result {
         Ok(res) => {
             if let Some(state) = app.try_state::<AppState>() {
-                tauri::async_runtime::spawn(crate::summary::speaker_names::identify_other_speakers(
-                    app.clone(),
-                    state.db_manager.pool().clone(),
-                    res.meeting_id.clone(),
-                ));
+                // One after the other: both rewrite speakers.json.
+                let (app, pool, meeting_id) = (app.clone(), state.db_manager.pool().clone(), res.meeting_id.clone());
+                tauri::async_runtime::spawn(async move {
+                    crate::diarization::caption_names::name_voices_from_captions(app.clone(), pool.clone(), meeting_id.clone())
+                        .await;
+                    crate::summary::speaker_names::identify_other_speakers(app, pool, meeting_id).await;
+                });
             }
             let _ = app.emit(
                 "retranscription-complete",
