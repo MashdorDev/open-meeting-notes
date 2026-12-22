@@ -235,18 +235,20 @@ impl Tracker {
         self.calls.iter().any(|(key, call)| call.active && !mic.contains(key))
     }
 
-    /// Returns the calls that started, and those that ended with when there
+    /// Returns the calls that started, with whether that is certain (a browser
+    /// back on the microphone after a long time may be a new call or an
+    /// unmute, as its sound can be music), and those that ended with when there
     /// was last a sign of them.
-    fn poll(&mut self, s: &Signals) -> (Vec<&'static str>, Vec<(&'static str, Instant)>) {
+    fn poll(&mut self, s: &Signals) -> (Vec<(&'static str, bool)>, Vec<(&'static str, Instant)>) {
         let mut started = Vec::new();
         let mut ended = Vec::new();
         for &key in &s.mic {
             let call = self.calls.entry(key).or_insert(Call { seen: 0, active: false, last_mic: s.now, last_sign: s.now, quiet: 0 });
             call.seen += 1;
-            let again = call.active && s.now.duration_since(call.last_mic) >= NEW_CALL_AFTER;
+            let again = call.active && key == "browser" && s.now.duration_since(call.last_mic) >= NEW_CALL_AFTER;
             if again || (!call.active && call.seen >= POLLS_TO_START) {
                 call.active = true;
-                started.push(key);
+                started.push((key, !again));
             }
             call.last_mic = s.now;
             call.last_sign = s.now;
@@ -433,7 +435,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
             // Claim a pending mark as soon as its recording starts. Checking
             // only when the call ends would find the 20 s wait long over.
             let call_recording = if recording { mark_for_session(session, recording_since) } else { None };
-            for key in started {
+            for (key, certain) in started {
                 let Some(call_app) = CALL_APPS.iter().find(|a| a.key == key) else { continue };
                 info!(
                     "Call detection: {} started using the microphone{}",
@@ -443,7 +445,9 @@ pub fn start<R: Runtime>(app: AppHandle<R>) {
                 if recording || ignored(key) || !onboarding_done(&app).await {
                     continue;
                 }
-                let auto_started = settings.auto_start;
+                // An unmute must not start recording a call the user chose to
+                // stop recording, so when in doubt only ask.
+                let auto_started = settings.auto_start && certain;
                 if auto_started {
                     // The recording-started notification says it began.
                     mark_pending(key.to_string());
@@ -491,7 +495,7 @@ mod tests {
         }
 
         /// Polls `n` times; returns the keys that started and ended.
-        fn poll(&mut self, n: u32, mic: &[&'static str], sound: &[&'static str], captions: Captions) -> (Vec<&'static str>, Vec<&'static str>) {
+        fn poll(&mut self, n: u32, mic: &[&'static str], sound: &[&'static str], captions: Captions) -> (Vec<(&'static str, bool)>, Vec<&'static str>) {
             let (mut started, mut ended) = (Vec::new(), Vec::new());
             for _ in 0..n {
                 self.polls += 1;
@@ -507,7 +511,7 @@ mod tests {
     fn a_call_starts_after_two_polls_and_ends_once_quiet() {
         let mut run = Run::new();
         assert_eq!(run.poll(1, &["zoom"], &[], Captions::Unknown), (vec![], vec![]));
-        assert_eq!(run.poll(9, &["zoom"], &[], Captions::Unknown), (vec!["zoom"], vec![]));
+        assert_eq!(run.poll(9, &["zoom"], &[], Captions::Unknown), (vec![("zoom", true)], vec![]));
         assert_eq!(run.poll(POLLS_TO_END - 1, &[], &[], Captions::Unknown), (vec![], vec![]));
         // Back before the end counts (a reload): still the same call.
         assert_eq!(run.poll(1, &["zoom"], &[], Captions::Unknown), (vec![], vec![]));
@@ -552,7 +556,13 @@ mod tests {
         run.poll(20, &[], &["browser"], Captions::Unknown);
         assert_eq!(run.poll(5, &["browser"], &["browser"], Captions::Unknown), (vec![], vec![]));
         run.poll(100, &[], &["browser"], Captions::Unknown);
-        assert_eq!(run.poll(5, &["browser"], &["browser"], Captions::Unknown), (vec!["browser"], vec![]));
+        assert_eq!(run.poll(5, &["browser"], &["browser"], Captions::Unknown), (vec![("browser", false)], vec![]));
+
+        // Zoom's sound is the call itself, so it is still the same one.
+        let mut run = Run::new();
+        run.poll(5, &["zoom"], &["zoom"], Captions::Unknown);
+        run.poll(120, &[], &["zoom"], Captions::Unknown);
+        assert_eq!(run.poll(5, &["zoom"], &["zoom"], Captions::Unknown), (vec![], vec![]));
     }
 
     #[test]
