@@ -9,7 +9,7 @@ import AnalyticsProvider from '@/components/AnalyticsProvider'
 import { Toaster, toast } from 'sonner'
 import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback } from 'react'
-import { listen, UnlistenFn } from '@tauri-apps/api/event'
+import { emit, listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { exit } from '@tauri-apps/plugin-process'
 import { useRouter } from 'next/navigation'
@@ -169,7 +169,7 @@ export default function RootLayout({
     return () => window.removeEventListener('start-recording-from-tray', start);
   }, []);
 
-  // The tray's Quit.
+  // The tray's Quit, which macOS Cmd+Q uses too.
   useEffect(() => {
     const quit = async () => {
       const left = await leaveMeeting(() => void exit(0), {
@@ -178,8 +178,16 @@ export default function RootLayout({
       });
       if (!left) await invoke('tray_quit_blocked');
     };
+    // Windows is signing out or shutting down, and ends the app either way.
+    const sessionEnding = () => {
+      void leaveMeeting(() => {}).finally(() => emit('session-end-saved'));
+    };
     window.addEventListener('quit-from-tray', quit);
-    return () => window.removeEventListener('quit-from-tray', quit);
+    window.addEventListener('session-ending', sessionEnding);
+    return () => {
+      window.removeEventListener('quit-from-tray', quit);
+      window.removeEventListener('session-ending', sessionEnding);
+    };
   }, []);
 
   // Back and Forward (mouse buttons, Alt+Left): Next shows the other page when
