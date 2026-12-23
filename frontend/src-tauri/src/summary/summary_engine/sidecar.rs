@@ -334,7 +334,9 @@ impl SidecarManager {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
 
-            command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+            // Builds running next to a test starve a helper below normal priority
+            let priority = if cfg!(test) { 0 } else { BELOW_NORMAL_PRIORITY_CLASS };
+            command.creation_flags(CREATE_NO_WINDOW | priority);
         }
 
         let mut child = command
@@ -488,14 +490,16 @@ impl SidecarManager {
         // Set shutdown flag
         self.should_shutdown.store(true, Ordering::SeqCst);
 
+        // For the write too: it blocks while the pipe is full of an unread prompt
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
         // Send shutdown command
         if self.is_healthy() {
             let request = serde_json::json!({"type": "shutdown"}).to_string();
-            let _timeout = Duration::from_secs(5);
 
             // Try to send shutdown command, but ignore errors
             // We don't use send_request to avoid incrementing counter
-            let _ = async {
+            let _ = tokio::time::timeout_at(deadline, async {
                 let mut stdin_lock = self.stdin_writer.lock().await;
                 if let Some(stdin) = stdin_lock.as_mut() {
                     stdin.write_all(request.as_bytes()).await?;
@@ -503,7 +507,7 @@ impl SidecarManager {
                     stdin.flush().await?;
                 }
                 Ok::<(), anyhow::Error>(())
-            }.await;
+            }).await;
         }
 
         // Kill process if still running
@@ -512,7 +516,7 @@ impl SidecarManager {
             // Kept until it has exited: a cancel can drop this stop halfway, and
             // the next one must still find the child
             if let Some(child) = child_lock.as_mut() {
-                match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                match tokio::time::timeout_at(deadline, child.wait()).await {
                     Ok(Ok(status)) => {
                         log::info!("Sidecar exited with status: {}", status);
                     }

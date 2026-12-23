@@ -311,14 +311,14 @@ mod tests {
     use super::*;
 
     /// A helper that answers every line, unless a `busy` file lies next to it:
-    /// then it deletes the file and is still generating when it gets stopped.
+    /// then it deletes the file and reads nothing more until it gets killed.
     #[cfg(windows)]
     const FAKE_HELPER: &str = r#"@echo off
 :next
 set /p request= || exit
 if exist "%~dp0busy" (
   del "%~dp0busy"
-  %SystemRoot%\System32\ping.exe -n 6 127.0.0.1 >nul
+  for /l %%i in (1,0,2) do rem
 )
 echo {"type":"response","text":"done","error":null}
 goto next
@@ -338,30 +338,32 @@ goto next
         std::fs::write(&helper, FAKE_HELPER.replace('\n', "\r\n")).unwrap();
         std::env::set_var("OMN_LLAMA_HELPER", &helper);
 
-        let summary = |token: CancellationToken| {
+        let summary = |prompt: String, token: CancellationToken| {
             let app_data = app_data.clone();
             tokio::spawn(async move {
-                generate_with_builtin(&app_data, "qwen3.5:2b", "", "", Some(&token)).await
+                generate_with_builtin(&app_data, "qwen3.5:2b", "", &prompt, Some(&token)).await
             })
         };
         let cancelled = CancellationToken::new();
-        let first = summary(cancelled.clone());
+        // Longer than the pipe holds, so its write is still blocked at the cancel
+        let first = summary("x".repeat(500_000), cancelled.clone());
         while busy.exists() {
             assert!(!first.is_finished(), "{:?}", first.await);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // One is queued before the cancel, one starts after it and is cancelled too
-        let queued = summary(CancellationToken::new());
+        let queued = summary(String::new(), CancellationToken::new());
         tokio::time::sleep(Duration::from_millis(100)).await;
         cancelled.cancel();
         let waiting = CancellationToken::new();
-        let given_up = summary(waiting.clone());
+        let given_up = summary(String::new(), waiting.clone());
         tokio::time::sleep(Duration::from_millis(100)).await;
         waiting.cancel();
 
         let given_up = tokio::time::timeout(Duration::from_secs(1), given_up).await;
         assert!(given_up.expect("a waiting summary can be cancelled at once").unwrap().is_err());
-        assert!(first.await.unwrap().is_err());
+        let first = tokio::time::timeout(Duration::from_secs(10), first).await;
+        assert!(first.expect("a cancel stops a helper that reads nothing").unwrap().is_err());
         let queued = tokio::time::timeout(Duration::from_secs(60), queued).await;
         assert_eq!(queued.expect("no deadlock").unwrap().unwrap(), "done");
     }
