@@ -6,6 +6,8 @@ import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 interface MeetingAudioPlayerProps {
   meetingId: string;
   audioRef: RefObject<HTMLAudioElement>;
+  /** Changes when the recording was replaced, so the new one is loaded. */
+  version: number;
   /** Whether a playable recording is on show, so lines can offer seeking. */
   onAvailable: (available: boolean) => void;
   /** Whether the meeting has a recording on disk, whether or not it plays here. */
@@ -20,7 +22,7 @@ interface MeetingAudioPlayerProps {
 const PLAYHEAD_STEP_SECONDS = 0.05;
 
 /** Plays the meeting's saved recording; renders nothing when none was saved. */
-export function MeetingAudioPlayer({ meetingId, audioRef, onAvailable, onRecordingFound, onPlayhead, onPlayOrSeek }: MeetingAudioPlayerProps) {
+export function MeetingAudioPlayer({ meetingId, audioRef, version, onAvailable, onRecordingFound, onPlayhead, onPlayOrSeek }: MeetingAudioPlayerProps) {
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -32,13 +34,13 @@ export function MeetingAudioPlayer({ meetingId, audioRef, onAvailable, onRecordi
     setPlaying(false);
     invoke<string | null>('get_meeting_audio_path', { meetingId })
       .then(path => {
-        if (!cancelled && path) setSrc(convertFileSrc(path));
+        if (!cancelled && path) setSrc(`${convertFileSrc(path)}?v=${version}`);
       })
       .catch(error => console.error('Failed to find the meeting recording:', error));
     return () => {
       cancelled = true;
     };
-  }, [meetingId]);
+  }, [meetingId, version]);
 
   useEffect(() => onAvailable(!!src && !failed), [src, failed, onAvailable]);
   useEffect(() => onRecordingFound(!!src), [src, onRecordingFound]);

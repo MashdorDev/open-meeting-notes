@@ -6,6 +6,7 @@ import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptVie
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
 import { OtherSpeakerName } from './OtherSpeakerName';
 import { MeetingAudioPlayer } from './MeetingAudioPlayer';
+import { MissingAudio } from './MissingAudio';
 import { SpeakerNameEditor, isCaptionOnlyLabel } from './SpeakerNameEditor';
 import { SpeakerAccuracy } from './SpeakerAccuracy';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -108,6 +109,7 @@ export function TranscriptPanel({
   const audioRef = useRef<HTMLAudioElement>(null);
   const [hasAudio, setHasAudio] = useState(false);
   const [hasRecording, setHasRecording] = useState(false);
+  const [audioVersion, setAudioVersion] = useState(0);
   const [playhead, setPlayhead] = useState<number | null>(null);
   // Bumped on each play or seek, so the list follows playback again after
   // Dor scrolled away.
@@ -201,11 +203,15 @@ export function TranscriptPanel({
           <MeetingAudioPlayer
             meetingId={meetingId}
             audioRef={audioRef}
+            version={audioVersion}
             onAvailable={setHasAudio}
             onRecordingFound={setHasRecording}
             onPlayhead={setPlayhead}
             onPlayOrSeek={resumeFollowing}
           />
+        )}
+        {meetingFolderPath && !isRecording && (
+          <MissingAudio key={meetingFolderPath} meetingFolder={meetingFolderPath} onAdded={() => setAudioVersion(v => v + 1)} />
         )}
         {onSaveOtherSpeakerNames && convertedSegments.some(s => s.speaker === 'system') && (
           <OtherSpeakerName names={otherSpeakerNames ?? []} onSave={onSaveOtherSpeakerNames} />

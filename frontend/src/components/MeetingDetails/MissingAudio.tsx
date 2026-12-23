@@ -1,0 +1,53 @@
+"use client";
+
+import { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
+
+interface MissingAudioProps {
+  meetingFolder: string;
+  onAdded: () => void;
+}
+
+/** Offers to add audio left on a lost drive; renders nothing when none is missing. */
+export function MissingAudio({ meetingFolder, onAdded }: MissingAudioProps) {
+  const [missingIn, setMissingIn] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+
+  useEffect(() => {
+    let current = true;
+    invoke<string | null>('get_missing_audio_folder', { meetingFolder })
+      .then(folder => { if (current) setMissingIn(folder); })
+      .catch(error => console.error('Failed to check for missing audio:', error));
+    return () => { current = false; };
+  }, [meetingFolder]);
+
+  if (!missingIn) return null;
+
+  const add = async () => {
+    setAdding(true);
+    try {
+      await invoke('add_missing_audio', { meetingFolder });
+      setMissingIn(null);
+      onAdded();
+      toast.success('The missing audio was added');
+    } catch (error) {
+      console.error('Failed to add the missing audio:', error);
+      toast.error('Could not add the missing audio', { description: String(error) });
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  return (
+    <div className="mt-2 flex items-center justify-between gap-2 rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
+      <span className="min-w-0 break-words">
+        Part of the recording is silent. The missing audio is still in {missingIn}.
+      </span>
+      <Button size="sm" disabled={adding} onClick={() => void add()}>
+        {adding ? 'Adding...' : 'Add missing audio'}
+      </Button>
+    </div>
+  );
+}

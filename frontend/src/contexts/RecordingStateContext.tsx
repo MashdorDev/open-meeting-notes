@@ -283,6 +283,17 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     return () => { unlisten.then(fn => fn()).catch(console.error); };
   }, []);
 
+  useEffect(() => {
+    const unlisten = listen<{ missing_in: string }>('recording-audio-missing', ({ payload }) => {
+      toast.warning('Part of the recording is silent', {
+        id: `recording-audio-missing-${payload.missing_in}`,
+        description: `The missing audio is still in ${payload.missing_in}. When that folder is available again, open the meeting and choose Add missing audio.`,
+        duration: Infinity,
+      });
+    });
+    return () => { unlisten.then(fn => fn()).catch(console.error); };
+  }, []);
+
   /**
    * Global mic hot-swap UI feedback.
    *

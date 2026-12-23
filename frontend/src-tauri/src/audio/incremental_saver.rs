@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use log::{info, warn, error};
 use super::encode::encode_single_audio;
+use super::import::extract_duration_from_metadata;
 use super::recording_state::AudioChunk;
 use serde::{Serialize, Deserialize};
 
@@ -26,7 +27,9 @@ const RESTORE_BUDGET: Duration = Duration::from_secs(90);
 /// Failed writes in a row before the folder counts as lost.
 const MAX_FAILURES: u32 = 2;
 const SAMPLE_RATE: u32 = 48000;
-/// In .checkpoints of a recording that changed folders: the parts left in the first one.
+/// In .checkpoints of a recording that changed folders: the parts left in the
+/// first one. After the save it lists those that are silent in audio.mp4, and
+/// .checkpoints stays, so they can be added later.
 const EARLIER_PARTS_FILE: &str = "earlier_parts.json";
 
 #[derive(Serialize, Deserialize)]
@@ -142,7 +145,7 @@ impl IncrementalAudioSaver {
         let parts: Vec<EarlierPart> = self.part_samples.iter().enumerate()
             .map(|(i, &samples)| EarlierPart { path: self.checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i)), samples })
             .collect();
-        std::fs::write(checkpoints_dir.join(EARLIER_PARTS_FILE), serde_json::to_vec(&parts)?)?;
+        write_earlier_parts(&checkpoints_dir, &parts)?;
         self.checkpoints_dir = checkpoints_dir;
         self.moved_from = Some(std::mem::replace(&mut self.meeting_folder, meeting_folder));
         self.failures = 0;
@@ -224,11 +227,19 @@ impl IncrementalAudioSaver {
             return Err(anyhow!("No audio checkpoints to merge - recording may have failed"));
         }
 
-        let all_restored = restore_earlier_parts(&self.checkpoints_dir, self.restore_budget).await?;
+        let missing = restore_earlier_parts(&self.checkpoints_dir, self.restore_budget).await?;
+        if self.moved_from.is_some() {
+            write_earlier_parts(&self.checkpoints_dir, &missing)?;
+        }
 
         // Merge all checkpoints using FFmpeg concat
         let final_audio_path = self.meeting_folder.join("audio.mp4");
-        self.merge_checkpoints(&final_audio_path).await?;
+        Self::merge_checkpoints(&self.checkpoints_dir, self.checkpoint_count, &final_audio_path).await?;
+
+        if !missing.is_empty() {
+            info!("Finalized recording, keeping the checkpoints until the missing parts are added");
+            return Ok(final_audio_path);
+        }
 
         // Clean up checkpoints directory
         info!("Cleaning up {} checkpoint files", self.checkpoint_count);
@@ -237,10 +248,8 @@ impl IncrementalAudioSaver {
             // Non-fatal - user can manually delete
         }
 
-        if let (Some(old), true) = (self.moved_from.take(), all_restored) {
-            if let Err(e) = timed(WRITE_TIMEOUT, move || remove_moved_folder(&old)).await {
-                warn!("Failed to clean up the folder the recording started in: {}", e);
-            }
+        if let Some(old) = self.moved_from.take() {
+            clean_up_moved_folder(old).await;
         }
 
         info!("Finalized recording");
@@ -250,15 +259,15 @@ impl IncrementalAudioSaver {
 
     /// Merge all checkpoint files into final audio.mp4 using FFmpeg concat
     /// Uses concat demuxer for fast merging without re-encoding
-    async fn merge_checkpoints(&self, output: &PathBuf) -> Result<()> {
-        info!("Merging {} checkpoints into final audio file...", self.checkpoint_count);
+    async fn merge_checkpoints(checkpoints_dir: &Path, count: u32, output: &Path) -> Result<()> {
+        info!("Merging {} checkpoints into final audio file...", count);
 
         // Create concat list file for FFmpeg
-        let list_file = self.checkpoints_dir.join("concat_list.txt");
+        let list_file = checkpoints_dir.join("concat_list.txt");
         let mut list_content = String::new();
 
-        for i in 0..self.checkpoint_count {
-            let checkpoint_path = self.checkpoints_dir
+        for i in 0..count {
+            let checkpoint_path = checkpoints_dir
                 .join(format!("audio_chunk_{:03}.mp4", i));
 
             // Verify checkpoint exists
@@ -287,6 +296,7 @@ impl IncrementalAudioSaver {
             "-safe", "0",            // Allow absolute paths
             "-i", list_file.to_str().unwrap(),
             "-c", "copy",            // Copy codec - no re-encoding!
+            "-f", "mp4",
             "-y",                    // Overwrite output file
             output.to_str().unwrap()
         ]);
@@ -312,7 +322,7 @@ impl IncrementalAudioSaver {
             return Err(anyhow!("Merged audio file was not created: {}", output.display()));
         }
 
-        info!("Successfully merged {} checkpoints", self.checkpoint_count);
+        info!("Successfully merged {} checkpoints", count);
 
         Ok(())
     }
@@ -330,23 +340,19 @@ impl IncrementalAudioSaver {
 
 /// Puts the parts listed in EARLIER_PARTS_FILE next to the later ones, under
 /// the names the merge expects. A part that cannot be read becomes silence of
-/// the same length, so transcript times still match. Returns whether all were read.
-async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Result<bool> {
-    let parts: Vec<EarlierPart> = match std::fs::read(checkpoints_dir.join(EARLIER_PARTS_FILE)) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e.into()),
-    };
+/// the same length, so transcript times still match. Returns the parts not read.
+async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Result<Vec<EarlierPart>> {
+    let parts = read_earlier_parts(checkpoints_dir)?;
     let started = std::time::Instant::now();
     let mut answering = true;
     let mut last_silence: Option<(usize, PathBuf)> = None;
-    let mut missing = 0;
+    let mut missing = Vec::new();
     for EarlierPart { path, samples } in parts {
         let target = checkpoints_dir.join(path.file_name().unwrap_or_default());
         let left = budget.saturating_sub(started.elapsed());
         if answering && !left.is_zero() {
             let copied = checkpoints_dir.join("earlier_part.tmp");
-            let copy_to = copied.clone();
+            let (path, copy_to) = (path.clone(), copied.clone());
             // Renamed here, so a copy given up on cannot replace the silence later.
             match timed(left.min(WRITE_TIMEOUT), move || Ok(std::fs::copy(&path, &copy_to)?)).await
                 .and_then(|_| Ok(std::fs::rename(&copied, &target)?))
@@ -358,7 +364,7 @@ async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Resu
                 }
             }
         }
-        missing += 1;
+        missing.push(EarlierPart { path, samples });
         // A run before this one may have copied it.
         if !target.exists() {
             let silence = checkpoints_dir.join("silence.tmp");
@@ -371,10 +377,86 @@ async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Resu
             last_silence = Some((samples, target));
         }
     }
-    if missing > 0 {
-        warn!("{} earlier parts of the recording are missing and are silent in the audio", missing);
+    if !missing.is_empty() {
+        warn!("{} earlier parts of the recording are missing and are silent in the audio", missing.len());
     }
-    Ok(missing == 0)
+    Ok(missing)
+}
+
+fn read_earlier_parts(checkpoints_dir: &Path) -> Result<Vec<EarlierPart>> {
+    match std::fs::read(checkpoints_dir.join(EARLIER_PARTS_FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_earlier_parts(checkpoints_dir: &Path, parts: &[EarlierPart]) -> Result<()> {
+    let temp = checkpoints_dir.join("earlier_parts.tmp");
+    std::fs::write(&temp, serde_json::to_vec(parts)?)?;
+    Ok(std::fs::rename(&temp, checkpoints_dir.join(EARLIER_PARTS_FILE))?)
+}
+
+/// The folder a recording started in, when it still has parts that are silent
+/// in the meeting's audio.
+pub(super) fn missing_audio_folder(meeting_folder: &Path) -> Result<Option<PathBuf>> {
+    let missing = read_earlier_parts(&meeting_folder.join(".checkpoints"))?;
+    // <folder>/.checkpoints/<part>
+    Ok(missing.first().and_then(|part| part.path.ancestors().nth(2)).map(Path::to_path_buf))
+}
+
+/// Makes the audio again with the missing parts in their place. The current
+/// audio and the originals stay as they are until the new audio is complete.
+pub(super) async fn add_missing_parts(meeting_folder: &Path) -> Result<()> {
+    let Some(old) = missing_audio_folder(meeting_folder)? else { return Ok(()) };
+    let checkpoints_dir = meeting_folder.join(".checkpoints");
+    let missing = restore_earlier_parts(&checkpoints_dir, Duration::MAX).await?;
+    if let Some(part) = missing.first() {
+        return Err(anyhow!("Cannot read {}. Connect the drive and try again. Nothing was changed.", part.path.display()));
+    }
+    let audio = meeting_folder.join("audio.mp4");
+    let merged = checkpoints_dir.join("merged.tmp");
+    let count = (0..).take_while(|i| checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i)).exists()).count();
+    IncrementalAudioSaver::merge_checkpoints(&checkpoints_dir, count as u32, &merged).await?;
+    // FFmpeg skips a part it cannot read and still succeeds.
+    let checked = audio.exists();
+    if checked {
+        let (before, after) = (extract_duration_from_metadata(&audio)?, extract_duration_from_metadata(&merged)?);
+        anyhow::ensure!((before - after).abs() < 1.0, "The new audio is {:.0} s long instead of {:.0} s. Nothing was changed.", after, before);
+    }
+    std::fs::rename(&merged, &audio)?;
+    write_earlier_parts(&checkpoints_dir, &[])?;
+    info!("Added the missing parts to the recording");
+    if let Err(e) = std::fs::remove_dir_all(&checkpoints_dir) {
+        warn!("Failed to clean up checkpoints: {}", e);
+    }
+    if checked {
+        clean_up_moved_folder(old).await;
+    }
+    Ok(())
+}
+
+async fn clean_up_moved_folder(folder: PathBuf) {
+    if let Err(e) = timed(WRITE_TIMEOUT, move || remove_moved_folder(&folder)).await {
+        warn!("Failed to clean up the folder the recording started in: {}", e);
+    }
+}
+
+/// Where the parts missing from a saved meeting's audio are, or None.
+#[tauri::command]
+pub async fn get_missing_audio_folder(meeting_folder: String) -> Result<Option<PathBuf>, String> {
+    missing_audio_folder(Path::new(&meeting_folder)).map_err(|e| format!("Failed to check for missing audio: {}", e))
+}
+
+/// Adds the parts that were missing when the meeting was saved.
+#[tauri::command]
+pub async fn add_missing_audio(meeting_folder: String) -> Result<(), String> {
+    // Also keeps a second click out while the first one works.
+    let _guard = super::retranscription::RetranscriptionGuard::acquire_for_restore()?;
+    add_missing_parts(Path::new(&meeting_folder)).await.map_err(|e| {
+        warn!("Failed to add the missing audio: {}", e);
+        e.to_string()
+    })
 }
 
 /// Removes what a recording that moved left behind, once all of it is in the
@@ -477,7 +559,9 @@ pub async fn recover_audio_from_checkpoints(
     }
 
     if !live {
-        if let Err(e) = restore_earlier_parts(&checkpoints_dir, Duration::MAX).await {
+        let restored = restore_earlier_parts(&checkpoints_dir, Duration::MAX).await
+            .and_then(|missing| write_earlier_parts(&checkpoints_dir, &missing));
+        if let Err(e) = restored {
             warn!("Failed to restore the parts from before the folder change: {}", e);
         }
     }
@@ -604,6 +688,11 @@ pub async fn cleanup_checkpoints(meeting_folder: String) -> Result<(), String> {
 
     let folder_path = PathBuf::from(&meeting_folder);
     let checkpoints_dir = folder_path.join(".checkpoints");
+
+    if !read_earlier_parts(&checkpoints_dir).is_ok_and(|missing| missing.is_empty()) {
+        info!("Keeping the checkpoints until the missing parts are added");
+        return Ok(());
+    }
 
     if checkpoints_dir.exists() {
         std::fs::remove_dir_all(&checkpoints_dir)

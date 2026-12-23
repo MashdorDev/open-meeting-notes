@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use super::recording_state::AudioChunk;
 use super::audio_processing::create_meeting_folder;
-use super::incremental_saver::{timed, timed_out, IncrementalAudioSaver, WRITE_TIMEOUT};
+use super::incremental_saver::{missing_audio_folder, timed, timed_out, IncrementalAudioSaver, WRITE_TIMEOUT};
 
 /// Structured transcript segment for JSON export
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -670,6 +670,12 @@ impl RecordingSaver {
             warn!("Failed to emit recording-saved event: {}", e);
         }
 
+        if let Some(folder) = self.get_meeting_folder() {
+            if let Ok(Some(missing_in)) = missing_audio_folder(&folder) {
+                let _ = app.emit("recording-audio-missing", serde_json::json!({ "missing_in": missing_in }));
+            }
+        }
+
         // Clean up transcript segments
         if let Ok(mut segments) = self.transcript_segments.lock() {
             segments.clear();
@@ -833,10 +839,13 @@ mod journal_tests {
 mod lost_folder_tests {
     use super::*;
     use crate::audio::ffmpeg::find_ffmpeg_path;
+    use crate::audio::incremental_saver::add_missing_parts;
     use crate::audio::recording_state::DeviceType;
 
+    /// Quieter when `seconds` is odd, to tell parts apart.
     fn tone(seconds: usize) -> AudioChunk {
-        let data = (0..48000 * seconds).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let volume = if seconds % 2 == 1 { 0.25 } else { 0.5 };
+        let data = (0..48000 * seconds).map(|i| (i as f32 * 0.05).sin() * volume).collect();
         AudioChunk { data, sample_rate: 48000, timestamp: 0.0, chunk_id: 0, device_type: DeviceType::Microphone }
     }
 
@@ -873,11 +882,19 @@ mod lost_folder_tests {
     }
 
     fn seconds_with_sound(file: &Path) -> Vec<bool> {
+        let samples = decode(file);
+        samples.chunks_exact(48000).map(|s| loudest(&s[12000..36000]) > 0.1).collect()
+    }
+
+    fn loudest(samples: &[f32]) -> f32 {
+        samples.iter().fold(0.0, |loudest, v| v.abs().max(loudest))
+    }
+
+    fn decode(file: &Path) -> Vec<f32> {
         let decoded = std::process::Command::new(find_ffmpeg_path().unwrap())
             .args(["-v", "error", "-i"]).arg(file).args(["-ac", "1", "-f", "f32le", "-"]).output().unwrap();
         assert!(decoded.status.success());
-        let samples: Vec<f32> = decoded.stdout.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-        samples.chunks_exact(48000).map(|s| s[12000..36000].iter().any(|v| v.abs() > 0.1)).collect()
+        decoded.stdout.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
     }
 
     #[tokio::test]
@@ -920,6 +937,40 @@ mod lost_folder_tests {
     }
 
     #[tokio::test]
+    async fn missing_parts_are_added_in_their_place_once_the_drive_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (saver, _) = record(dir.path(), &["30", "31", "-", "30", "5", "10", "stop"]).await;
+        assert_eq!(finish(&saver).await, [vec![false; 61], vec![true; 45]].concat());
+        let folder = saver.get_meeting_folder().unwrap();
+        let audio = folder.join("audio.mp4");
+        let (before, length) = (std::fs::read(&audio).unwrap(), decode(&audio).len());
+        let old = missing_audio_folder(&folder).unwrap().unwrap();
+        assert_eq!(old.parent(), Some(dir.path().join("drive").as_path()));
+
+        let error = add_missing_parts(&folder).await.unwrap_err().to_string();
+        assert!(error.contains("audio_chunk_000.mp4"), "{error}");
+        assert!(std::fs::read(&audio).unwrap() == before);
+
+        // An original cut short.
+        std::fs::rename(dir.path().join("gone"), dir.path().join("drive")).unwrap();
+        let part = old.join(".checkpoints/audio_chunk_001.mp4");
+        let whole = std::fs::read(&part).unwrap();
+        std::fs::write(&part, &whole[..20]).unwrap();
+        assert!(add_missing_parts(&folder).await.is_err());
+        assert!(std::fs::read(&audio).unwrap() == before && part.exists());
+
+        std::fs::write(&part, &whole).unwrap();
+        add_missing_parts(&folder).await.unwrap();
+        assert_eq!(seconds_with_sound(&audio), vec![true; 106]);
+        let samples = decode(&audio);
+        assert_eq!(samples.len(), length);
+        let at = |second: usize| loudest(&samples[second * 48000..(second + 1) * 48000]);
+        assert!(at(28) > 0.4 && at(32) < 0.3 && at(59) < 0.3 && at(63) > 0.4, "each part at its own time");
+        assert_eq!(missing_audio_folder(&folder).unwrap(), None);
+        assert!(!folder.join(".checkpoints").exists() && !old.exists());
+    }
+
+    #[tokio::test]
     async fn a_disk_that_wakes_up_at_stop_keeps_the_recording() {
         let dir = tempfile::tempdir().unwrap();
         let (saver, _) = record(dir.path(), &["10"]).await;
@@ -956,5 +1007,7 @@ mod lost_folder_tests {
         let recovered = crate::audio::incremental_saver::recover_audio_from_checkpoints(folder.to_string_lossy().into_owned(), 48000).await.unwrap();
         assert_eq!(recovered.status, "success");
         assert_eq!(seconds_with_sound(&folder.join("audio.mp4")), [vec![true; 30], vec![false; 30], vec![true; 35]].concat());
+        crate::audio::incremental_saver::cleanup_checkpoints(folder.to_string_lossy().into_owned()).await.unwrap();
+        assert_eq!(missing_audio_folder(&folder).unwrap(), Some(old), "can still be added");
     }
 }
