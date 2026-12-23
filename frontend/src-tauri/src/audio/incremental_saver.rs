@@ -19,7 +19,10 @@ struct AudioData {
 
 /// A dead network share can hang a write for minutes; past this it counts as
 /// lost. Long enough for a busy machine to encode a part.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// For copying all earlier parts back at stop, which has 300 s for the whole
+/// save. A drive that needs longer counts as gone for the parts left.
+const RESTORE_BUDGET: Duration = Duration::from_secs(90);
 /// Failed writes in a row before the folder counts as lost.
 const MAX_FAILURES: u32 = 2;
 const SAMPLE_RATE: u32 = 48000;
@@ -60,6 +63,7 @@ pub struct IncrementalAudioSaver {
     next_write_samples: usize,
     failures: u32,
     attempts: u32,
+    pub(super) restore_budget: Duration,
 }
 
 impl IncrementalAudioSaver {
@@ -87,6 +91,7 @@ impl IncrementalAudioSaver {
             next_write_samples: sample_rate as usize * 30,
             failures: 0,
             attempts: 0,
+            restore_budget: RESTORE_BUDGET,
         })
     }
 
@@ -217,7 +222,7 @@ impl IncrementalAudioSaver {
             return Err(anyhow!("No audio checkpoints to merge - recording may have failed"));
         }
 
-        restore_earlier_parts(&self.checkpoints_dir).await?;
+        restore_earlier_parts(&self.checkpoints_dir, self.restore_budget).await?;
 
         // Merge all checkpoints using FFmpeg concat
         let final_audio_path = self.meeting_folder.join("audio.mp4");
@@ -318,22 +323,26 @@ impl IncrementalAudioSaver {
 /// Puts the parts listed in EARLIER_PARTS_FILE next to the later ones, under
 /// the names the merge expects. A part that cannot be read becomes silence of
 /// the same length, so transcript times still match.
-async fn restore_earlier_parts(checkpoints_dir: &Path) -> Result<()> {
+async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Result<()> {
     let parts: Vec<EarlierPart> = match std::fs::read(checkpoints_dir.join(EARLIER_PARTS_FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
+    let started = std::time::Instant::now();
     let mut answering = true;
+    let mut last_silence: Option<(usize, PathBuf)> = None;
     let mut missing = 0;
     for EarlierPart { path, samples } in parts {
         let target = checkpoints_dir.join(path.file_name().unwrap_or_default());
-        if answering {
-            let (copy_to, part) = (checkpoints_dir.join("earlier_part.tmp"), target.clone());
-            match timed(WRITE_TIMEOUT, move || {
-                std::fs::copy(&path, &copy_to)?;
-                Ok(std::fs::rename(&copy_to, &part)?)
-            }).await {
+        let left = budget.saturating_sub(started.elapsed());
+        if answering && !left.is_zero() {
+            let copied = checkpoints_dir.join("earlier_part.tmp");
+            let copy_to = copied.clone();
+            // Renamed here, so a copy given up on cannot replace the silence later.
+            match timed(left.min(WRITE_TIMEOUT), move || Ok(std::fs::copy(&path, &copy_to)?)).await
+                .and_then(|_| Ok(std::fs::rename(&copied, &target)?))
+            {
                 Ok(()) => continue,
                 Err(e) => {
                     warn!("Cannot read an earlier part of the recording: {}", e);
@@ -345,8 +354,13 @@ async fn restore_earlier_parts(checkpoints_dir: &Path) -> Result<()> {
         // A run before this one may have copied it.
         if !target.exists() {
             let silence = checkpoints_dir.join("silence.tmp");
-            encode_single_audio(bytemuck::cast_slice(&vec![0f32; samples]), SAMPLE_RATE, 1, &silence)?;
+            // Encoding takes a quarter of a second, too long for hundreds of parts.
+            match &last_silence {
+                Some((length, file)) if *length == samples => { std::fs::copy(file, &silence)?; }
+                _ => encode_single_audio(bytemuck::cast_slice(&vec![0f32; samples]), SAMPLE_RATE, 1, &silence)?,
+            }
             std::fs::rename(&silence, &target)?;
+            last_silence = Some((samples, target));
         }
     }
     if missing > 0 {
@@ -444,7 +458,7 @@ pub async fn recover_audio_from_checkpoints(
     }
 
     if !live {
-        if let Err(e) = restore_earlier_parts(&checkpoints_dir).await {
+        if let Err(e) = restore_earlier_parts(&checkpoints_dir, Duration::MAX).await {
             warn!("Failed to restore the parts from before the folder change: {}", e);
         }
     }

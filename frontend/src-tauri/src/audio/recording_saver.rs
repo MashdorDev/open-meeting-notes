@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use super::recording_state::AudioChunk;
 use super::audio_processing::create_meeting_folder;
-use super::incremental_saver::{timed, timed_out, IncrementalAudioSaver};
+use super::incremental_saver::{timed, timed_out, IncrementalAudioSaver, WRITE_TIMEOUT};
 
 /// Structured transcript segment for JSON export
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,7 +276,7 @@ impl RecordingSaver {
         let Some(folder) = self.get_meeting_folder() else { return };
         for _ in 0..2 {
             let (saver, folder) = (self.clone(), folder.clone());
-            let written = timed(Duration::from_secs(5), move || {
+            let written = timed(WRITE_TIMEOUT, move || {
                 // Not held during the write, which can hang.
                 let metadata = saver.metadata.lock().unwrap().clone();
                 metadata.map_or(Ok(()), |m| saver.write_metadata(&folder, &m))
@@ -827,6 +827,35 @@ mod lost_folder_tests {
         let dir = tempfile::tempdir().unwrap();
         let saver = record(dir.path(), &["30", "30", "-", "30", "5", "+", "10", "stop"]).await;
         assert_eq!(finish(&saver).await, vec![true; 105]);
+    }
+
+    #[tokio::test]
+    async fn parts_not_copied_in_time_are_silent_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let saver = record(dir.path(), &["30", "30", "-", "30", "5", "+", "10", "stop"]).await;
+        saver.incremental_saver.as_ref().unwrap().lock().await.restore_budget = Duration::ZERO;
+        assert_eq!(finish(&saver).await, [vec![false; 60], vec![true; 45]].concat());
+        let old = std::fs::read_dir(dir.path().join("drive")).unwrap().next().unwrap().unwrap().path();
+        for part in ["audio_chunk_000.mp4", "audio_chunk_001.mp4"] {
+            assert!(old.join(".checkpoints").join(part).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_wakes_up_at_stop_keeps_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let saver = record(dir.path(), &["10"]).await;
+        // Stands in for the disk: the write at stop waits for this lock.
+        let metadata = saver.metadata.clone();
+        let (held, ready) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _held = metadata.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(7));
+        });
+        ready.recv().unwrap();
+        saver.secure_folder().await;
+        assert!(!dir.path().join("default").exists());
     }
 
     #[tokio::test]
