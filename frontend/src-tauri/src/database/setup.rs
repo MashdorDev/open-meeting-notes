@@ -36,12 +36,24 @@ async fn open_database(app: &AppHandle) -> Result<(), String> {
         return create_first_database(app).await;
     }
 
-    let db_manager = DatabaseManager::new_from_app_handle(app)
+    let (db_manager, set_aside) = DatabaseManager::new_from_app_handle(app)
         .await
         .map_err(|e| format!("Failed to initialize database manager: {}", e))?;
 
     app.manage(AppState { db_manager });
     info!("Database initialized successfully");
+    if set_aside {
+        show_message(
+            app,
+            MessageDialogKind::Warning,
+            "Your newest meetings may be missing",
+            "The meetings database was damaged. The app opened it without its newest changes, \
+             so the last meetings or edits may be missing.\n\n\
+             Nothing was deleted. The damaged files are in the data folder, with names that \
+             start with meeting_minutes.sqlite.damaged. Keep them: the missing meetings may \
+             still be in there.",
+        );
+    }
     Ok(())
 }
 
@@ -58,7 +70,7 @@ async fn create_first_database(app: &AppHandle) -> Result<(), String> {
     };
     let imports_legacy = matches!(import, Some(Ok(())));
 
-    let db_manager = DatabaseManager::new_from_app_handle(app)
+    let (db_manager, _) = DatabaseManager::new_from_app_handle(app)
         .await
         .map_err(|e| e.to_string())?;
 

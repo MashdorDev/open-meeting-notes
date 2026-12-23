@@ -1,6 +1,6 @@
 use sqlx::{migrate::MigrateDatabase, Result, Sqlite, SqlitePool, Transaction};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tauri::Manager;
 
 #[derive(Clone)]
@@ -60,7 +60,7 @@ impl DatabaseManager {
     /// has no database of its own; the old file is only read.
     pub async fn import_legacy(legacy_path: &Path, db_path: &Path) -> Result<()> {
         let importing = db_path.with_extension("sqlite.importing");
-        remove_import_files(&importing).await;
+        remove_database_files(&importing).await;
 
         log::info!("Importing database from {:?} to {:?}", legacy_path, db_path);
         let result = async {
@@ -72,79 +72,104 @@ impl DatabaseManager {
         .await;
 
         if result.is_err() {
-            remove_import_files(&importing).await;
+            remove_database_files(&importing).await;
         }
         result
     }
 
-    pub async fn new_from_app_handle(app_handle: &tauri::AppHandle) -> Result<Self> {
+    /// Also returns whether the newest changes were set aside (see `open_existing`).
+    pub async fn new_from_app_handle(app_handle: &tauri::AppHandle) -> Result<(Self, bool)> {
         // Resolve the app's data directory
         let app_data_dir = app_handle
             .path()
             .app_data_dir()
             .expect("failed to get app data dir");
-        if !app_data_dir.exists() {
-            fs::create_dir_all(&app_data_dir).map_err(|e| sqlx::Error::Io(e))?;
+        let db_path = app_data_dir.join("meeting_minutes.sqlite");
+        log::info!("Tauri DB path: {:?}", db_path);
+        Self::open_existing(&db_path).await
+    }
+
+    /// Open the database. A run that did not close cleanly leaves a -wal file,
+    /// which can hold meetings the main file does not have yet. If that file
+    /// does not fit the main one, merely opening and closing the two makes
+    /// SQLite write it into the main file and delete it, which breaks both. So
+    /// such a pair is tried on a copy first. If only the main file opens, the
+    /// pair is kept under a dated name, the app runs on the main file, and the
+    /// result is true. If neither opens, both files stay as they are.
+    async fn open_existing(db_path: &Path) -> Result<(Self, bool)> {
+        let wal = with_suffix(db_path, "-wal");
+        let has_wal = fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
+        if !has_wal || !db_path.exists() {
+            return Ok((Self::new(&db_path.to_string_lossy()).await?, false));
         }
 
-        // Define database paths
-        let tauri_db_path = app_data_dir
-            .join("meeting_minutes.sqlite")
-            .to_string_lossy()
-            .to_string();
-
-        // WAL file paths for defensive cleanup
-        let wal_path = app_data_dir.join("meeting_minutes.sqlite-wal");
-        let shm_path = app_data_dir.join("meeting_minutes.sqlite-shm");
-
-        log::info!("Tauri DB path: {}", tauri_db_path);
-
-        // Try to open database with defensive WAL handling
-        match Self::new(&tauri_db_path).await {
-            Ok(db_manager) => {
-                log::info!("Database opened successfully");
-                Ok(db_manager)
-            }
-            Err(e) => {
-                // Check if error is due to corrupted WAL file
-                let error_msg = e.to_string();
-                if error_msg.contains("malformed") || error_msg.contains("corrupt") {
-                    log::warn!("Database appears corrupted, likely due to orphaned WAL file. Attempting recovery...");
-                    log::warn!("Error details: {}", error_msg);
-
-                    // Delete potentially corrupted WAL/SHM files
-                    if wal_path.exists() {
-                        match fs::remove_file(&wal_path) {
-                            Ok(_) => log::info!("Removed orphaned WAL file: {:?}", wal_path),
-                            Err(e) => log::warn!("Failed to remove WAL file: {}", e),
-                        }
-                    }
-                    if shm_path.exists() {
-                        match fs::remove_file(&shm_path) {
-                            Ok(_) => log::info!("Removed orphaned SHM file: {:?}", shm_path),
-                            Err(e) => log::warn!("Failed to remove SHM file: {}", e),
-                        }
-                    }
-
-                    // Retry connection without WAL files
-                    log::info!("Retrying database connection after WAL cleanup...");
-                    match Self::new(&tauri_db_path).await {
-                        Ok(db_manager) => {
-                            log::info!("Database opened successfully after WAL recovery");
-                            Ok(db_manager)
-                        }
-                        Err(retry_err) => {
-                            log::error!("Database connection failed even after WAL cleanup: {}", retry_err);
-                            Err(retry_err)
-                        }
-                    }
-                } else {
-                    // Not a WAL-related error, propagate original error
-                    log::error!("Database connection failed: {}", error_msg);
-                    Err(e)
+        let trial = db_path.with_extension("sqlite.checking");
+        let damage = match Self::try_copy(db_path, Some(&wal), &trial).await {
+            Err(e) if is_damage(&e) => e,
+            result => {
+                if let Err(e) = result {
+                    log::warn!("Could not check the database on a copy: {}", e);
                 }
+                return Ok((Self::new(&db_path.to_string_lossy()).await?, false));
+            }
+        };
+        log::warn!("The database is damaged: {}", damage);
+        if let Err(e) = Self::try_copy(db_path, None, &trial).await {
+            log::error!("The main file does not open without its -wal either: {}", e);
+            return Err(damage);
+        }
+
+        let kept = unused_kept_path(db_path);
+        let kept_wal = with_suffix(&kept, "-wal");
+        // The -shm file is only an index of the -wal, and SQLite rebuilds it.
+        let moved = match fs::copy(db_path, &kept) {
+            Ok(_) => retry_while_open(|| fs::rename(&wal, &kept_wal)).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = moved {
+            log::error!("Could not set the -wal aside: {}", e);
+            let _ = fs::remove_file(&kept);
+            return Err(damage);
+        }
+        log::warn!("Kept the damaged database as {:?}", kept);
+
+        match Self::new(&db_path.to_string_lossy()).await {
+            Ok(db_manager) => Ok((db_manager, true)),
+            Err(e) => {
+                // Put the pair back, so the next launch starts from the same files.
+                for (from, to) in [(&kept_wal, wal.as_path()), (&kept, db_path)] {
+                    if let Err(e) = retry_while_open(|| fs::rename(from, to)).await {
+                        log::error!("Could not put {:?} back: {}", from, e);
+                    }
+                }
+                Err(e)
             }
         }
+    }
+
+    /// Open and migrate a copy, and remove it again. The main file on its own
+    /// must also be whole: with damage of its own, losing the -wal helps nobody.
+    async fn try_copy(db_path: &Path, wal: Option<&Path>, trial: &Path) -> Result<()> {
+        remove_database_files(trial).await;
+        let result = async {
+            fs::copy(db_path, trial)?;
+            if let Some(wal) = wal {
+                fs::copy(wal, with_suffix(trial, "-wal"))?;
+            }
+            let db = Self::new(&trial.to_string_lossy()).await?;
+            let check = match wal {
+                Some(_) => Ok("ok".to_string()),
+                None => sqlx::query_scalar("PRAGMA quick_check(1)").fetch_one(db.pool()).await,
+            };
+            db.cleanup().await?;
+            match check? {
+                problem if problem != "ok" => Err(sqlx::Error::Protocol(problem)),
+                _ => Ok(()),
+            }
+        }
+        .await;
+        remove_database_files(trial).await;
+        result
     }
 
     /// Check if this is the first launch (sqlite database doesn't exist yet)
@@ -209,6 +234,41 @@ impl DatabaseManager {
     }
 }
 
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// A name for today's damaged files that no earlier set has.
+fn unused_kept_path(db_path: &Path) -> PathBuf {
+    let today = chrono::Local::now().format(".damaged-%Y-%m-%d").to_string();
+    let mut kept = with_suffix(db_path, &today);
+    let mut n = 2;
+    while kept.exists() || with_suffix(&kept, "-wal").exists() {
+        kept = with_suffix(db_path, &format!("{}-{}", today, n));
+        n += 1;
+    }
+    kept
+}
+
+/// SQLITE_CORRUPT or SQLITE_NOTADB, also when a migration ran into it. A
+/// locked file or a failing migration is not damage.
+fn is_damage(error: &sqlx::Error) -> bool {
+    use sqlx::migrate::MigrateError;
+    match error {
+        sqlx::Error::Migrate(e) => match e.as_ref() {
+            MigrateError::Execute(e) | MigrateError::ExecuteMigration(e, _) => is_damage(e),
+            _ => false,
+        },
+        sqlx::Error::Database(e) => e
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| matches!(code & 0xff, 11 | 26)),
+        _ => false,
+    }
+}
+
 /// A closed connection lets go of its file a moment later, and until then
 /// Windows refuses to rename or delete it. Tries for up to two seconds.
 async fn retry_while_open(action: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
@@ -223,13 +283,13 @@ async fn retry_while_open(action: impl Fn() -> std::io::Result<()>) -> std::io::
     action()
 }
 
-/// Removes the unfinished copy of an import.
-async fn remove_import_files(importing: &Path) {
+/// Removes a temporary copy of the database.
+async fn remove_database_files(db_path: &Path) {
     for suffix in ["", "-wal", "-shm", "-journal"] {
-        let path = format!("{}{}", importing.to_string_lossy(), suffix);
+        let path = with_suffix(db_path, suffix);
         match retry_while_open(|| fs::remove_file(&path)).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                log::warn!("Could not remove {}: {}", path, e)
+                log::warn!("Could not remove {:?}: {}", path, e)
             }
             _ => {}
         }
@@ -359,5 +419,165 @@ mod tests {
         assert_eq!(title, "Garden plan");
         db.cleanup().await.unwrap();
         assert!(fs::read(&legacy).unwrap() == before);
+    }
+
+    /// A restored older main file next to the -wal of the newer one, which
+    /// holds the meeting 'm2'.
+    async fn write_mismatched_pair(db_path: &Path) {
+        let dir = tempfile::tempdir().unwrap();
+        let newer = dir.path().join("newer.sqlite");
+        write_old_database(&newer).await;
+        fs::copy(&newer, db_path).unwrap();
+        copy_open_wal(&newer, db_path).await;
+    }
+
+    /// What a crash leaves: a -wal that holds the meeting 'm2', and its main file.
+    async fn write_matching_pair(db_path: &Path) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.sqlite");
+        write_old_database(&source).await;
+        DatabaseManager::new(&source.to_string_lossy()).await.unwrap().cleanup().await.unwrap();
+        fs::copy(&source, db_path).unwrap();
+        copy_open_wal(&source, db_path).await;
+    }
+
+    /// Adds the meeting 'm2' to `source`, and gives `db_path` the -wal that
+    /// holds it.
+    async fn copy_open_wal(source: &Path, db_path: &Path) {
+        let source_path = source.to_string_lossy().to_string();
+        DatabaseManager::new(&source_path).await.unwrap().cleanup().await.unwrap();
+        let pool = SqlitePool::connect(&source_path).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO meetings (id, title, created_at, updated_at)
+                 VALUES ('m2', 'Paint colours', '2025-01-02', '2025-01-02');
+             CREATE TABLE extra (id TEXT);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        fs::copy(with_suffix(source, "-wal"), with_suffix(db_path, "-wal")).unwrap();
+        pool.close().await;
+    }
+
+    /// The connection lets go of its files a moment after it is closed.
+    async fn close(db: DatabaseManager, db_path: &Path) {
+        db.cleanup().await.unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let path = with_suffix(db_path, suffix);
+            retry_while_open(|| match path.exists() {
+                true => Err(std::io::ErrorKind::PermissionDenied.into()),
+                false => Ok(()),
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn meeting_ids(db: &DatabaseManager) -> Vec<String> {
+        sqlx::query_scalar("SELECT id FROM meetings ORDER BY id").fetch_all(db.pool()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_wal_that_does_not_fit_is_kept_and_the_main_file_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("meeting_minutes.sqlite");
+        let wal = with_suffix(&db_path, "-wal");
+        let mut expected = vec!["meeting_minutes.sqlite".to_string()];
+        let mut sets = Vec::new();
+
+        // The second damage on the same day must not replace the first set.
+        for suffix in ["", "-2"] {
+            write_mismatched_pair(&db_path).await;
+            let kept = unused_kept_path(&db_path);
+            assert!(kept.to_string_lossy().ends_with(&format!(
+                "{}{}",
+                chrono::Local::now().format("sqlite.damaged-%Y-%m-%d"),
+                suffix
+            )));
+            sets.push((kept, fs::read(&db_path).unwrap(), fs::read(&wal).unwrap()));
+
+            let (db, set_aside) = DatabaseManager::open_existing(&db_path).await.unwrap();
+            assert!(set_aside);
+            assert_eq!(meeting_ids(&db).await, ["m1"]);
+            close(db, &db_path).await;
+        }
+
+        for (kept, main_bytes, wal_bytes) in &sets {
+            let kept_wal = with_suffix(kept, "-wal");
+            assert!(fs::read(kept).unwrap() == *main_bytes);
+            assert!(fs::read(&kept_wal).unwrap() == *wal_bytes);
+            for path in [kept, &kept_wal] {
+                expected.push(path.file_name().unwrap().to_string_lossy().to_string());
+            }
+        }
+        expected.sort();
+        assert_eq!(files_in(dir.path()), expected);
+
+        let (db, set_aside) = DatabaseManager::open_existing(&db_path).await.unwrap();
+        assert!(!set_aside);
+        close(db, &db_path).await;
+    }
+
+    #[tokio::test]
+    async fn a_damaged_main_file_and_its_wal_stay_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("meeting_minutes.sqlite");
+        // Damaged after the first page or from the start. The last case opens
+        // without its -wal, but its meetings cannot be read.
+        for (fits, damaged_from) in [(true, 4096), (true, 0), (false, 4096)] {
+            if fits {
+                write_matching_pair(&db_path).await;
+            } else {
+                write_mismatched_pair(&db_path).await;
+            }
+            let mut main_bytes = fs::read(&db_path).unwrap();
+            main_bytes[damaged_from..].fill(0xff);
+            fs::write(&db_path, &main_bytes).unwrap();
+            let wal = with_suffix(&db_path, "-wal");
+            let wal_bytes = fs::read(&wal).unwrap();
+
+            assert!(DatabaseManager::open_existing(&db_path).await.is_err());
+
+            assert_eq!(files_in(dir.path()), ["meeting_minutes.sqlite", "meeting_minutes.sqlite-wal"]);
+            assert!(fs::read(&db_path).unwrap() == main_bytes);
+            assert!(fs::read(&wal).unwrap() == wal_bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_good_wal_left_by_a_crash_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("meeting_minutes.sqlite");
+        write_matching_pair(&db_path).await;
+
+        let (db, set_aside) = DatabaseManager::open_existing(&db_path).await.unwrap();
+        assert!(!set_aside);
+        assert_eq!(meeting_ids(&db).await, ["m1", "m2"]);
+        close(db, &db_path).await;
+        assert_eq!(files_in(dir.path()), ["meeting_minutes.sqlite"]);
+    }
+
+    #[tokio::test]
+    async fn a_locked_database_is_not_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("meeting_minutes.sqlite");
+        let path = db_path.to_string_lossy().to_string();
+        write_old_database(&db_path).await;
+        DatabaseManager::new(&path).await.unwrap().cleanup().await.unwrap();
+        let other = SqlitePool::connect(&path).await.unwrap();
+        let mut lock = other.acquire().await.unwrap();
+        sqlx::raw_sql(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             UPDATE meetings SET title = 'Roof';",
+        )
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+        let error = DatabaseManager::open_existing(&db_path).await.err().unwrap();
+        assert!(!is_damage(&error), "{error}");
+        assert!(files_in(dir.path()).iter().all(|name| !name.contains("damaged")));
+        drop(lock);
+        other.close().await;
     }
 }
