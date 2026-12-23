@@ -1,5 +1,5 @@
 use crate::summary::llm_client::{generate_summary, LLMProvider};
-use crate::summary::summary_engine::models::DEFAULT_MAX_TOKENS;
+use crate::summary::summary_engine::{models::DEFAULT_MAX_TOKENS, sidecar::TIMED_OUT};
 use crate::summary::templates::Template;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -69,11 +69,16 @@ pub fn require_visible_markdown(stage: &str, cleaned: &CleanedLlmMarkdown) -> Re
 
 const MAX_CHUNK_ATTEMPTS: usize = 2;
 
+/// The built-in helper would need just as long for the same chunk again, so a
+/// time-out there is final.
 fn should_retry_chunk_failure(
     attempt: usize,
+    provider: &LLMProvider,
+    error: &str,
     cancellation_token: Option<&CancellationToken>,
 ) -> bool {
     attempt < MAX_CHUNK_ATTEMPTS
+        && !(provider == &LLMProvider::BuiltInAI && error.starts_with(TIMED_OUT))
         && !cancellation_token.is_some_and(CancellationToken::is_cancelled)
 }
 
@@ -268,6 +273,33 @@ fn final_prompt_fits(system_prompt: &str, user_prompt: &str, token_threshold: us
         <= token_threshold
 }
 
+const SUMMARY_SEPARATOR: &str = "\n---\n";
+
+/// Splits chunk summaries into the prompts that combine them: one for all of
+/// them, or on a CPU as many as it takes to stay within `cpu_merge_limit`. The
+/// first group always has two, so combining them again and again ends.
+fn group_for_combining(summaries: Vec<String>, cpu_merge_limit: Option<usize>) -> Vec<Vec<String>> {
+    let Some(limit) = cpu_merge_limit else {
+        return vec![summaries];
+    };
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for summary in summaries {
+        match groups.last_mut() {
+            Some(group)
+                if group.len() < 2
+                    || group.iter().map(|s| rough_token_count(s)).sum::<usize>()
+                        + rough_token_count(&summary)
+                        + DEFAULT_MAX_TOKENS as usize
+                        <= limit =>
+            {
+                group.push(summary)
+            }
+            _ => groups.push(vec![summary]),
+        }
+    }
+    groups
+}
+
 const NONE_NOTED: &str = "None noted in this section.";
 
 /// A table whose rows hold nothing but placeholders becomes the plain
@@ -431,6 +463,7 @@ pub(crate) async fn generate_meeting_summary(
     template_id: &str,
     template: &Template,
     token_threshold: usize,
+    cpu_merge_limit: Option<usize>,
     ollama_endpoint: Option<&str>,
     custom_openai_endpoint: Option<&str>,
     max_tokens: Option<u32>,
@@ -499,7 +532,11 @@ pub(crate) async fn generate_meeting_summary(
                             {
                                 return Err("Summary generation was cancelled".to_string());
                             }
-                            Err(_) if should_retry_chunk_failure(attempt, cancellation_token) => {
+                            Err(error)
+                                if should_retry_chunk_failure(
+                                    attempt, provider, &error, cancellation_token,
+                                ) =>
+                            {
                                 warn!(
                                     "Summary chunk retry; chunk={}/{}, attempt={}/{}",
                                     index + 1,
@@ -517,10 +554,10 @@ pub(crate) async fn generate_meeting_summary(
                                     MAX_CHUNK_ATTEMPTS
                                 );
                                 return Err(format!(
-                                    "Summary generation could not complete because transcript section {} of {} failed after {} attempts: {}. Please retry.",
+                                    "Summary generation could not complete because transcript section {} of {} failed after {} attempt(s): {}. Please retry.",
                                     index + 1,
                                     num_chunks,
-                                    MAX_CHUNK_ATTEMPTS,
+                                    attempt,
                                     error
                                 ));
                             }
@@ -531,31 +568,41 @@ pub(crate) async fn generate_meeting_summary(
                     return Err("Multi-level summarization failed: No chunks were processed successfully.".to_string());
                 }
                 successful_chunk_count = chunk_summaries.len() as i64;
-                let joined = chunk_summaries.join("\n---\n");
-                content_to_summarize = if chunk_summaries.len() == 1
-                    || final_prompt_fits(
+                while chunk_summaries.len() > 1
+                    && !final_prompt_fits(
                         &final_system_prompt,
-                        &build_final_report_user_prompt(&joined, custom_prompt),
-                        token_threshold,
+                        &build_final_report_user_prompt(
+                            &chunk_summaries.join(SUMMARY_SEPARATOR),
+                            custom_prompt,
+                        ),
+                        cpu_merge_limit.unwrap_or(token_threshold),
                     )
                 {
-                    joined
-                } else {
                     info!("Chunk summaries do not fit the final prompt, combining them first");
-                    let prompt = build_combine_summary_user_prompt(&joined);
-                    let completion = generate_summary(
-                        client, provider, model_name, api_key,
-                        "You are an expert at synthesizing meeting summaries.", &prompt,
-                        ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
-                        app_data_dir, cancellation_token,
-                    )
-                    .await?;
-                    let cleaned = clean_llm_markdown_detailed(&completion.content);
-                    stage_reasoning_stripped |=
-                        completion.reasoning_stripped || cleaned.reasoning_stripped;
-                    require_visible_markdown("Combined summary", &cleaned)?;
-                    cleaned.markdown
-                };
+                    let mut combined = Vec::new();
+                    for group in group_for_combining(chunk_summaries, cpu_merge_limit) {
+                        if let [single] = group.as_slice() {
+                            combined.push(single.clone());
+                            continue;
+                        }
+                        let prompt =
+                            build_combine_summary_user_prompt(&group.join(SUMMARY_SEPARATOR));
+                        let completion = generate_summary(
+                            client, provider, model_name, api_key,
+                            "You are an expert at synthesizing meeting summaries.", &prompt,
+                            ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
+                            app_data_dir, cancellation_token,
+                        )
+                        .await?;
+                        let cleaned = clean_llm_markdown_detailed(&completion.content);
+                        stage_reasoning_stripped |=
+                            completion.reasoning_stripped || cleaned.reasoning_stripped;
+                        require_visible_markdown("Combined summary", &cleaned)?;
+                        combined.push(cleaned.markdown);
+                    }
+                    chunk_summaries = combined;
+                }
+                content_to_summarize = chunk_summaries.join(SUMMARY_SEPARATOR);
             } else {
                 successful_chunk_count = 1;
             }
@@ -756,6 +803,17 @@ mod tests {
     }
 
     #[test]
+    fn combining_is_split_on_a_cpu_only() {
+        let sizes = |limit| -> Vec<usize> {
+            let summaries = vec!["s".repeat(10_000); 5]; // 3500 tokens each
+            group_for_combining(summaries, limit).iter().map(Vec::len).collect()
+        };
+        assert_eq!(sizes(None), [5]);
+        assert_eq!(sizes(Some(3 * 3500 + DEFAULT_MAX_TOKENS as usize)), [3, 2]);
+        assert_eq!(sizes(Some(1000)), [2, 2, 1]);
+    }
+
+    #[test]
     fn long_user_context_counts_towards_the_final_prompt() {
         let threshold = 32768 - 300;
         let joined = ["c".repeat(3000), "d".repeat(3000)].join("\n---\n");
@@ -863,11 +921,19 @@ mod tests {
 
     #[test]
     fn chunk_retries_once_unless_cancelled() {
-        assert!(should_retry_chunk_failure(1, None));
-        assert!(!should_retry_chunk_failure(2, None));
+        let builtin = LLMProvider::BuiltInAI;
+        assert!(should_retry_chunk_failure(1, &builtin, "Generation failed", None));
+        assert!(!should_retry_chunk_failure(2, &builtin, "Generation failed", None));
         let cancellation_token = CancellationToken::new();
         cancellation_token.cancel();
-        assert!(!should_retry_chunk_failure(1, Some(&cancellation_token)));
+        assert!(!should_retry_chunk_failure(1, &builtin, "", Some(&cancellation_token)));
+    }
+
+    #[test]
+    fn a_chunk_that_timed_out_in_the_helper_is_not_repeated() {
+        let error = format!("{TIMED_OUT} after 900s");
+        assert!(!should_retry_chunk_failure(1, &LLMProvider::BuiltInAI, &error, None));
+        assert!(should_retry_chunk_failure(1, &LLMProvider::Ollama, &error, None));
     }
 
     // resolve_cached_english matrix -------------------------------------------

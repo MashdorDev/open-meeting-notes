@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use super::models;
@@ -45,6 +45,7 @@ enum Request {
 enum Response {
     Response { text: String, error: Option<String> },
     Error { message: String },
+    Pong { gpu: Option<bool> },
 }
 
 // ============================================================================
@@ -74,6 +75,34 @@ async fn get_sidecar_manager() -> Result<Arc<SidecarManager>> {
     global_manager
         .clone()
         .ok_or_else(|| anyhow!("Sidecar manager not initialized. Call init_sidecar_manager first."))
+}
+
+async fn get_or_init_sidecar_manager(app_data_dir: &PathBuf) -> Result<Arc<SidecarManager>> {
+    let mut global_manager = SIDECAR_MANAGER.lock().await;
+    if let Some(manager) = global_manager.as_ref() {
+        return Ok(manager.clone());
+    }
+    log::info!("Initializing sidecar manager");
+    let manager = Arc::new(SidecarManager::new(app_data_dir.clone())?);
+    *global_manager = Some(manager.clone());
+    Ok(manager)
+}
+
+/// One request at a time: a cancelled one keeps its turn until its sidecar
+/// has stopped, and a model change never interrupts a running summary
+async fn take_turn<'a>(
+    manager: &'a SidecarManager,
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<MutexGuard<'a, ()>> {
+    match cancellation_token {
+        Some(token) => tokio::select! {
+            turn = manager.wait_for_turn() => Ok(turn),
+            _ = token.cancelled() => {
+                Err(anyhow!("Generation cancelled while waiting for the sidecar"))
+            }
+        },
+        None => Ok(manager.wait_for_turn().await),
+    }
 }
 
 /// Get cached model path with read-through caching to avoid repeated filesystem I/O
@@ -157,28 +186,8 @@ pub async fn generate_with_builtin(
     // Apply model-specific chat template
     let formatted_prompt =
         models::format_prompt(&model_def.template, system_prompt, user_prompt)?;
-    // Get or initialize sidecar manager
-    let manager = {
-        let mut global_manager = SIDECAR_MANAGER.lock().await;
-        if global_manager.is_none() {
-            log::info!("Initializing sidecar manager");
-            let new_manager = SidecarManager::new(app_data_dir.clone())?;
-            *global_manager = Some(Arc::new(new_manager));
-        }
-        global_manager.clone().unwrap()
-    };
-
-    // One request at a time: a cancelled one keeps its turn until its sidecar
-    // has stopped, and a model change never interrupts a running summary
-    let _turn = match cancellation_token {
-        Some(token) => tokio::select! {
-            turn = manager.wait_for_turn() => turn,
-            _ = token.cancelled() => {
-                return Err(anyhow!("Generation cancelled while waiting for the sidecar"));
-            }
-        },
-        None => manager.wait_for_turn().await,
-    };
+    let manager = get_or_init_sidecar_manager(app_data_dir).await?;
+    let _turn = take_turn(&manager, cancellation_token).await?;
 
     // Ensure sidecar is running with this model
     manager.ensure_running(model_path.clone()).await?;
@@ -254,6 +263,32 @@ pub async fn generate_with_builtin(
             }
         }
         Response::Error { message } => Err(anyhow!("Sidecar error: {}", message)),
+        Response::Pong { .. } => Err(anyhow!("Unexpected sidecar response: {}", response_json)),
+    }
+}
+
+/// Whether the helper can run the model on a GPU. Starts the helper for the
+/// first call; the answer holds until the app quits.
+pub async fn helper_has_gpu(
+    app_data_dir: &PathBuf,
+    model_name: &str,
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<bool> {
+    static HAS_GPU: OnceLock<bool> = OnceLock::new();
+    if let Some(gpu) = HAS_GPU.get() {
+        return Ok(*gpu);
+    }
+
+    let model_path = get_cached_model_path(app_data_dir, model_name)?;
+    let manager = get_or_init_sidecar_manager(app_data_dir).await?;
+    let _turn = take_turn(&manager, cancellation_token).await?;
+    manager.ensure_running(model_path).await?;
+    let response = manager
+        .send_request(r#"{"type":"ping"}"#.to_string(), Duration::from_secs(30))
+        .await?;
+    match serde_json::from_str(&response)? {
+        Response::Pong { gpu: Some(gpu) } => Ok(*HAS_GPU.get_or_init(|| gpu)),
+        _ => Err(anyhow!("The helper did not name its device: {}", response)),
     }
 }
 
@@ -366,6 +401,16 @@ goto next
         assert!(first.expect("a cancel stops a helper that reads nothing").unwrap().is_err());
         let queued = tokio::time::timeout(Duration::from_secs(60), queued).await;
         assert_eq!(queued.expect("no deadlock").unwrap().unwrap(), "done");
+    }
+
+    #[test]
+    fn a_pong_names_the_device_except_from_an_old_helper() {
+        let gpu = |json| match serde_json::from_str(json).unwrap() {
+            Response::Pong { gpu } => gpu,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(gpu(r#"{"type":"pong","gpu":false}"#), Some(false));
+        assert_eq!(gpu(r#"{"type":"pong"}"#), None);
     }
 
     #[test]

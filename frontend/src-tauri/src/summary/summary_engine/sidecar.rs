@@ -66,6 +66,9 @@ pub struct SidecarManager {
     idle_timeout_secs: u64,
 }
 
+/// Starts the error of a request that reached its time limit
+pub const TIMED_OUT: &str = "Request timed out";
+
 /// RAII guard for tracking active requests
 /// Decrements the active request count when dropped
 struct RequestGuard {
@@ -422,7 +425,7 @@ impl SidecarManager {
                 if let Err(shutdown_err) = self.shutdown().await {
                     log::error!("Failed to shutdown sidecar after timeout: {}", shutdown_err);
                 }
-                Err(anyhow!("Request timed out after {:?}", timeout))
+                Err(anyhow!("{} after {:?}", TIMED_OUT, timeout))
             }
         }
     }

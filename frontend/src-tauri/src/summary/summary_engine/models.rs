@@ -328,9 +328,36 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 /// Generation timeout (how long to wait for a response)
 pub const GENERATION_TIMEOUT_SECS: u64 = 900; // 15 minutes
 
+/// Largest chunk, in rough tokens, for a helper without a GPU. On an i9-13900H
+/// with qwen3.5:4b it takes 4 minutes, and one of twice the size takes 7, so a
+/// CPU 3 times slower still keeps within GENERATION_TIMEOUT_SECS.
+const CPU_CHUNK_TOKENS: usize = 7892;
+
+/// Largest prompt that merges chunk summaries on a CPU, in rough tokens with
+/// room for the answer.
+pub const CPU_MERGE_LIMIT_TOKENS: usize = 20480;
+
+/// How much transcript one request may hold, in rough tokens
+pub fn chunk_tokens(context_size: u32, has_gpu: bool) -> usize {
+    // Reserve 300 tokens for prompt overhead
+    let fits_context = context_size.saturating_sub(300) as usize;
+    if has_gpu {
+        fits_context
+    } else {
+        fits_context.min(CPU_CHUNK_TOKENS)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunks_are_smaller_only_without_a_gpu() {
+        assert_eq!(chunk_tokens(32768, true), 32468);
+        assert_eq!(chunk_tokens(32768, false), CPU_CHUNK_TOKENS);
+        assert_eq!(chunk_tokens(4096, false), 3796);
+    }
 
     #[test]
     fn qwen35_models_are_registered_with_expected_metadata() {

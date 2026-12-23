@@ -45,7 +45,7 @@ enum Request {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Response {
     Response { text: String, error: Option<String> },
-    Pong,
+    Pong { gpu: bool },
     Goodbye,
     Error { message: String },
 }
@@ -670,7 +670,9 @@ fn main() -> Result<()> {
                     }
                     Ok(Request::Ping) => {
                         state.update_activity();
-                        send_response(&Response::Pong)?;
+                        send_response(&Response::Pong {
+                            gpu: state.backend.supports_gpu_offload(),
+                        })?;
                     }
                     Ok(Request::Shutdown) => {
                         eprintln!("🛑 Shutdown requested");
