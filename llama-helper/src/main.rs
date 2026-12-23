@@ -545,7 +545,28 @@ fn send_response(response: &Response) -> Result<()> {
     Ok(())
 }
 
+/// Ends this process once the app that started it is gone. Stdin is only read
+/// between requests, so the main loop misses a closed pipe while it generates.
+/// On Windows the app puts this process in a job object instead.
+#[cfg(unix)]
+fn exit_with_parent() {
+    use std::os::unix::process::parent_id;
+
+    let parent = parent_id();
+    std::thread::spawn(move || {
+        while parent_id() == parent {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        // SAFETY: _exit takes no pointers. It skips the exit handlers, which
+        // would free the model while the main thread still uses it.
+        unsafe { libc::_exit(1) }
+    });
+}
+
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    exit_with_parent();
+
     // Get idle timeout from environment variable (default 5 minutes)
     let idle_timeout_secs = std::env::var("LLAMA_IDLE_TIMEOUT")
         .ok()
