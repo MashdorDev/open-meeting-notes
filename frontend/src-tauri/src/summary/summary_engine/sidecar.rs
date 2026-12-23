@@ -91,8 +91,10 @@ impl Drop for RequestGuard {
 impl SidecarManager {
     /// Create a new sidecar manager
     pub fn new(_app_data_dir: PathBuf) -> Result<Self> {
-        let helper_binary_path = Self::resolve_helper_binary()?;
+        Ok(Self::with_helper(Self::resolve_helper_binary()?))
+    }
 
+    pub(super) fn with_helper(helper_binary_path: PathBuf) -> Self {
         // Get idle timeout from env var or use default
         let idle_timeout_secs = std::env::var("LLAMA_IDLE_TIMEOUT")
             .ok()
@@ -105,7 +107,7 @@ impl SidecarManager {
         );
         log::info!("Helper binary path: {}", helper_binary_path.display());
 
-        Ok(Self {
+        Self {
             child_process: Arc::new(Mutex::new(None)),
             stdin_writer: Arc::new(Mutex::new(None)),
             stdout_reader: Arc::new(Mutex::new(None)),
@@ -118,7 +120,7 @@ impl SidecarManager {
             lifecycle: Arc::new(Mutex::new(())),
             turn: Arc::new(Mutex::new(())),
             idle_timeout_secs,
-        })
+        }
     }
 
     /// Resolve the path to llama-helper binary
@@ -394,26 +396,29 @@ impl SidecarManager {
         // Track active request
         let _guard = RequestGuard::new(self.active_request_count.clone());
 
-        // Write request to stdin
-        {
-            let mut stdin_lock = self.stdin_writer.lock().await;
-            let stdin = stdin_lock
-                .as_mut()
-                .ok_or_else(|| anyhow!("Sidecar not running"))?;
+        // The write counts too: it blocks while the helper reads nothing
+        let exchange = async {
+            {
+                let mut stdin_lock = self.stdin_writer.lock().await;
+                let stdin = stdin_lock
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("Sidecar not running"))?;
 
-            stdin
-                .write_all(request_json.as_bytes())
-                .await
-                .context("Failed to write request to stdin")?;
-            stdin
-                .write_all(b"\n")
-                .await
-                .context("Failed to write newline")?;
-            stdin.flush().await.context("Failed to flush stdin")?;
-        }
+                stdin
+                    .write_all(request_json.as_bytes())
+                    .await
+                    .context("Failed to write request to stdin")?;
+                stdin
+                    .write_all(b"\n")
+                    .await
+                    .context("Failed to write newline")?;
+                stdin.flush().await.context("Failed to flush stdin")?;
+            }
 
-        // Read response from stdout with timeout
-        match tokio::time::timeout(timeout, self.read_response()).await {
+            self.read_response().await
+        };
+
+        match tokio::time::timeout(timeout, exchange).await {
             Ok(Ok(response)) => {
                 self.update_activity().await;
                 Ok(response)

@@ -413,6 +413,26 @@ goto next
         assert_eq!(gpu(r#"{"type":"pong"}"#), None);
     }
 
+    /// Reads nothing until it gets killed
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_time_limit_covers_a_prompt_that_nobody_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper.cmd");
+        std::fs::write(&helper, "@for /l %%i in (1,0,2) do @rem\r\n").unwrap();
+        let manager = SidecarManager::with_helper(helper);
+        manager.ensure_running(dir.path().join("model")).await.unwrap();
+
+        // Longer than the pipe holds
+        let request = manager.send_request("x".repeat(500_000), Duration::from_millis(500));
+        let result = tokio::time::timeout(Duration::from_secs(20), request).await;
+        let stopped = !manager.is_healthy();
+        manager.shutdown().await.unwrap(); // else a failure hangs on the write
+        let error = result.expect("the write has a limit").unwrap_err().to_string();
+        assert!(error.starts_with(super::super::sidecar::TIMED_OUT), "{error}");
+        assert!(stopped);
+    }
+
     #[test]
     fn test_request_serialization() {
         let request = Request::Generate {
