@@ -509,7 +509,9 @@ impl SidecarManager {
         // Kill process if still running
         {
             let mut child_lock = self.child_process.lock().await;
-            if let Some(mut child) = child_lock.take() {
+            // Kept until it has exited: a cancel can drop this stop halfway, and
+            // the next one must still find the child
+            if let Some(child) = child_lock.as_mut() {
                 match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
                     Ok(Ok(status)) => {
                         log::info!("Sidecar exited with status: {}", status);
@@ -523,6 +525,7 @@ impl SidecarManager {
                     }
                 }
             }
+            *child_lock = None;
         }
 
         // Clear handles
