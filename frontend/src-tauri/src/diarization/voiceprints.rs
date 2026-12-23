@@ -147,33 +147,71 @@ const MIN_LINES_TO_KEEP: usize = 2;
 /// further than that, its lines get no label.
 const FOLD_SIMILARITY: f32 = 0.4;
 
+/// How close two voices on several lines must end up to be one person heard
+/// as two. Two different people reached 0.73 in saved meetings, so a split
+/// below this stays: joining two people is worse than splitting one.
+const SAME_VOICE_SIMILARITY: f32 = 0.75;
+
+/// The voice in `voices` that sounds most like `voice`, and how close it is.
+fn closest_voice(voice: &Voiceprint, voices: &[Voiceprint]) -> Option<(f32, usize)> {
+    voices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (cosine_similarity(&voice.embedding, &v.embedding), i))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
 /// Folds the voices on a single line into the closest voice on more lines.
 /// In a call with 3 people, 17 of 20 voices were such
 /// phantoms; of 9 checked against the call's own transcript, 7 sat closest
-/// to the right person, 1 to the wrong one and 1 to no one. Returns the
+/// to the right person, 1 to the wrong one and 1 to no one. Then joins the
+/// voices that ended up as the same one, except those in `own_voice` (the
+/// user) and those that match two different named people. Returns the
 /// voices kept and, for each folded label, the label its lines now carry.
 /// With no voice to fold into, nothing changes.
-pub fn fold_single_line_voices(voices: Vec<Voiceprint>) -> (Vec<Voiceprint>, HashMap<String, Option<String>>) {
-    let (kept, folded): (Vec<_>, Vec<_>) = voices.into_iter().partition(|v| v.lines >= MIN_LINES_TO_KEEP);
-    if kept.is_empty() {
-        return (folded, HashMap::new());
+pub fn fold_extra_voices(
+    voices: Vec<Voiceprint>,
+    own_voice: &[String],
+) -> (Vec<Voiceprint>, HashMap<String, Option<String>>) {
+    let (heard, single): (Vec<_>, Vec<_>) = voices.into_iter().partition(|v| v.lines >= MIN_LINES_TO_KEEP);
+    if heard.is_empty() {
+        return (single, HashMap::new());
     }
-    let folds = folded
+    let mut folds: HashMap<String, Option<String>> = single
         .into_iter()
         .map(|voice| {
-            let target = kept
-                .iter()
-                .map(|k| (cosine_similarity(&voice.embedding, &k.embedding), k))
-                .max_by(|a, b| a.0.total_cmp(&b.0))
-                .filter(|(similarity, _)| *similarity >= FOLD_SIMILARITY)
-                .map(|(_, k)| k.label.clone());
-            (voice.label, target)
+            let target = closest_voice(&voice, &heard).filter(|(similarity, _)| *similarity >= FOLD_SIMILARITY);
+            (voice.label, target.map(|(_, i)| heard[i].label.clone()))
         })
         .collect();
+
+    let order: Vec<String> = heard.iter().map(|v| v.label.clone()).collect();
+    let (mut kept, mut others): (Vec<_>, Vec<_>) = heard.into_iter().partition(|v| own_voice.contains(&v.label));
+    let own = kept.len();
+    // Largest first, so a voice joins the one with the steadier average.
+    others.sort_by_key(|v| std::cmp::Reverse(v.lines));
+    for voice in others {
+        let same = closest_voice(&voice, &kept[own..])
+            .filter(|(similarity, _)| *similarity >= SAME_VOICE_SIMILARITY)
+            .map(|(_, i)| own + i)
+            .filter(|&i| voice.name.is_none() || kept[i].name.is_none() || voice.name == kept[i].name);
+        let Some(i) = same else {
+            kept.push(voice);
+            continue;
+        };
+        let target = &mut kept[i];
+        target.lines += voice.lines;
+        target.name = target.name.take().or(voice.name);
+        for fold in folds.values_mut().filter(|fold| fold.as_ref() == Some(&voice.label)) {
+            *fold = Some(target.label.clone());
+        }
+        folds.insert(voice.label, Some(target.label.clone()));
+    }
+    kept.sort_by_key(|v| order.iter().position(|label| *label == v.label));
     (kept, folds)
 }
 
-/// Saves the folds of one meeting (see `fold_single_line_voices`).
+/// Saves the folds of one meeting (see `fold_extra_voices`).
 pub fn write_folds(folder: &Path, folds: &HashMap<String, Option<String>>) -> std::io::Result<()> {
     std::fs::write(folder.join(FOLDS_FILE), serde_json::to_vec(folds)?)
 }
@@ -399,7 +437,7 @@ pub fn finish_live_voices(folder: &Path) -> std::io::Result<usize> {
         remove_live_voices(folder);
         return Ok(0);
     }
-    let (kept, folds) = fold_single_line_voices(live.voices);
+    let (kept, folds) = fold_extra_voices(live.voices, &live.own_voice);
     let kept: Vec<_> = kept.into_iter().filter(|v| !live.own_voice.contains(&v.label)).collect();
     if !live.own_voice.is_empty() {
         write_own_voice(folder, &live.own_voice)?;
@@ -512,7 +550,7 @@ mod tests {
             voice("Speaker 4", 1, vec![-0.6, -0.8]),
             speaker_5,
         ];
-        let (kept, folds) = fold_single_line_voices(voices);
+        let (kept, folds) = fold_extra_voices(voices, &[]);
         assert_eq!(kept.iter().map(|v| v.label.as_str()).collect::<Vec<_>>(), ["Speaker 1", "Speaker 3", "Speaker 5"]);
         assert_eq!(
             folds,
@@ -527,8 +565,40 @@ mod tests {
     #[test]
     fn keeps_every_voice_when_none_has_two_lines() {
         let voices = vec![voice("Speaker 1", 1, vec![1.0, 0.0]), voice("Speaker 2", 1, vec![0.0, 1.0])];
-        let (kept, folds) = fold_single_line_voices(voices.clone());
+        let (kept, folds) = fold_extra_voices(voices.clone(), &[]);
         assert_eq!((kept, folds.is_empty()), (voices, true));
+    }
+
+    #[test]
+    fn joins_a_voice_that_split_in_two_and_keeps_different_people_apart() {
+        let labels = |voices: &[Voiceprint]| voices.iter().map(|v| v.label.clone()).collect::<Vec<_>>();
+        let to = |label: &str| Some(label.to_string());
+        let voices = vec![
+            voice("Speaker 1", 5, vec![0.8, 0.6, 0.0]),
+            voice("Speaker 2", 1, vec![0.6, 0.8, 0.0]),
+            voice("Speaker 3", 40, vec![1.0, 0.0, 0.0]),
+            // 0.7 from Speaker 3: as close as two different people have come.
+            voice("Speaker 4", 30, vec![0.7, 0.0, 0.714]),
+        ];
+        let (kept, folds) = fold_extra_voices(voices.clone(), &[]);
+        assert_eq!(labels(&kept), ["Speaker 3", "Speaker 4"]);
+        assert_eq!((kept[0].lines, &kept[0].embedding), (45, &voices[2].embedding));
+        // Speaker 2 folded into Speaker 1, and follows it.
+        assert_eq!(folds, HashMap::from([("Speaker 1".into(), to("Speaker 3")), ("Speaker 2".into(), to("Speaker 3"))]));
+
+        // The user is not joined with anyone, whichever of the two it is.
+        for own in ["Speaker 1", "Speaker 3"] {
+            let (kept, folds) = fold_extra_voices(voices.clone(), &[own.to_string()]);
+            assert_eq!(labels(&kept), ["Speaker 1", "Speaker 3", "Speaker 4"]);
+            assert_eq!(folds, HashMap::from([("Speaker 2".into(), to("Speaker 1"))]));
+        }
+
+        // Nor are voices that match two different people; one name carries over.
+        let mut named = voices.clone();
+        named[0].name = to("Ana");
+        assert_eq!(fold_extra_voices(named.clone(), &[]).0[0].name, to("Ana"));
+        named[2].name = to("Ben");
+        assert_eq!(labels(&fold_extra_voices(named, &[]).0), ["Speaker 1", "Speaker 3", "Speaker 4"]);
     }
 
     fn profile(name: &str, embedding: Vec<f32>) -> VoiceProfile {

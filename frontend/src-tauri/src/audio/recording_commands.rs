@@ -1279,7 +1279,7 @@ async fn stop_recording_for_session<R: Runtime>(
         info!("🧹 Performing final cleanup and saving recording data");
 
         let meeting_name = manager.get_meeting_name();
-        let (kept, folds) = crate::diarization::voiceprints::fold_single_line_voices(std::mem::take(&mut voiceprints));
+        let (kept, folds) = crate::diarization::voiceprints::fold_extra_voices(std::mem::take(&mut voiceprints), &own_voice);
         voiceprints = kept;
         manager.apply_speaker_folds(&folds);
         // After the folds: a one-line voice may have folded into the user's.
@@ -1320,7 +1320,7 @@ async fn stop_recording_for_session<R: Runtime>(
         // Even when no voice was kept: the folds may point at the user's.
         if let (Some(folder), false) = (&meeting_folder, folds.is_empty()) {
             match crate::diarization::voiceprints::write_folds(folder, &folds) {
-                Ok(()) => info!("Folded {} one-line voices into the others", folds.len()),
+                Ok(()) => info!("Folded {} extra voices into the others", folds.len()),
                 Err(e) => warn!("Failed to save speaker folds: {}", e),
             }
         }
@@ -1329,7 +1329,7 @@ async fn stop_recording_for_session<R: Runtime>(
                 crate::diarization::voiceprints::remove_live_voices(folder);
             } else {
                 match crate::diarization::voiceprints::finish_live_voices(folder) {
-                    Ok(folded) => info!("Saved the voices kept while recording and folded {} one-line voices", folded),
+                    Ok(folded) => info!("Saved the voices kept while recording and folded {} extra voices", folded),
                     Err(e) => warn!("Failed to save the voices kept while recording: {}", e),
                 }
             }
