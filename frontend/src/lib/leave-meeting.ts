@@ -21,21 +21,25 @@ export function trackUnsavedSummary(summary: UnsavedSummary) {
 }
 
 /**
- * Every way out of a meeting goes through here: a summary edit is saved, then
- * `go` navigates. If the save fails the meeting stays open and this is false.
+ * Everything that ends a summary edit (leaving the meeting, quitting, generating
+ * a new summary) goes through here: the edit is saved, then `go` runs. If the
+ * save fails the meeting stays as it is and this is false.
  */
-export async function leaveMeeting(go: () => void): Promise<boolean> {
+export async function leaveMeeting(go: () => void, refused = {
+  title: 'This meeting stays open: its summary edit could not be saved',
+  action: 'Leave without saving',
+}): Promise<boolean> {
   const summary = openSummary;
   if (summary?.isUnsaved()) {
     try {
       // Again for text typed during the save.
       while (openSummary === summary && summary.isUnsaved()) await summary.save();
     } catch (error) {
-      toast.error('This meeting stays open: its summary edit could not be saved', {
+      toast.error(refused.title, {
         id: NOTICE_ID,
         description: error instanceof Error ? error.message : String(error),
         duration: Infinity,
-        action: { label: 'Leave without saving', onClick: go },
+        action: { label: refused.action, onClick: go },
       });
       return false;
     }

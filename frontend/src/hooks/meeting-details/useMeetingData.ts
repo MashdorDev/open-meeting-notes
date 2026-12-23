@@ -6,7 +6,7 @@ import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { dismissUnsavedNotice, trackUnsavedSummary } from '@/lib/leave-meeting';
-import { hasVisibleSummaryContent } from '@/lib/summary-content';
+import { hasVisibleSummaryContent, parseSummaryContent } from '@/lib/summary-content';
 
 interface UseMeetingDataProps {
   meeting: any;
@@ -33,6 +33,12 @@ export function useMeetingData({ meeting, summaryData, storedSummary, onMeetingU
   const showSummary = useCallback((summary: MeetingSummary | null, stored: unknown) => {
     storedSummaryRef.current = stored;
     setAiSummary(summary);
+  }, []);
+
+  // Saving an edit leaves aiSummary alone, since replacing it would reset the
+  // open editor. Once the editor closes, the saved text has to take its place.
+  const showStoredSummary = useCallback(() => {
+    setAiSummary(parseSummaryContent(storedSummaryRef.current));
   }, []);
 
   // Leaving this meeting saves the edit first.
@@ -152,6 +158,7 @@ export function useMeetingData({ meeting, summaryData, storedSummary, onMeetingU
     // Setters
     setMeetingTitle,
     showSummary,
+    showStoredSummary,
     setIsSummaryDirty,
 
     // Handlers

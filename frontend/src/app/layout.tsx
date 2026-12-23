@@ -11,6 +11,7 @@ import "sonner/dist/styles.css"
 import { useState, useEffect, useCallback } from 'react'
 import { listen, UnlistenFn } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
+import { exit } from '@tauri-apps/plugin-process'
 import { useRouter } from 'next/navigation'
 import { leaveMeeting } from '@/lib/leave-meeting'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -156,7 +157,8 @@ export default function RootLayout({
   // The tray's Start Recording: the home page starts one when it loads with
   // this flag set.
   useEffect(() => {
-    const start = async () => {
+    const start = async (event: Event) => {
+      event.preventDefault(); // Heard: the tray leaves no flag.
       const left = await leaveMeeting(() => {
         sessionStorage.setItem('autoStartRecording', 'true');
         window.location.assign('/');
@@ -165,6 +167,36 @@ export default function RootLayout({
     };
     window.addEventListener('start-recording-from-tray', start);
     return () => window.removeEventListener('start-recording-from-tray', start);
+  }, []);
+
+  // The tray's Quit.
+  useEffect(() => {
+    const quit = async () => {
+      const left = await leaveMeeting(() => void exit(0), {
+        title: 'The app stays open: your summary edit could not be saved',
+        action: 'Quit without saving',
+      });
+      if (!left) await invoke('tray_quit_blocked');
+    };
+    window.addEventListener('quit-from-tray', quit);
+    return () => window.removeEventListener('quit-from-tray', quit);
+  }, []);
+
+  // Back and Forward (mouse buttons, Alt+Left): Next shows the other page when
+  // it sees this event, so it is held until an open summary edit is saved.
+  useEffect(() => {
+    let passing = false;
+    const hold = (event: PopStateEvent) => {
+      if (passing) return;
+      event.stopImmediatePropagation();
+      void leaveMeeting(() => {
+        passing = true;
+        window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
+        passing = false;
+      });
+    };
+    window.addEventListener('popstate', hold, true);
+    return () => window.removeEventListener('popstate', hold, true);
   }, []);
 
   // Handle file drop for audio import

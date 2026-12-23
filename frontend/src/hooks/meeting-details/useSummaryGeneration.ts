@@ -11,6 +11,7 @@ import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
+import { leaveMeeting } from '@/lib/leave-meeting';
 
 import {
   detectAndCacheSummaryLanguage,
@@ -78,6 +79,7 @@ interface UseSummaryGenerationProps {
   onMeetingUpdated?: () => Promise<void>;
   updateMeetingTitle: (title: string) => void;
   setAiSummary: (summary: MeetingSummary | null, stored: unknown) => void;
+  showStoredSummary: () => void;
   onOpenModelSettings?: () => void;
 }
 
@@ -91,6 +93,7 @@ export function useSummaryGeneration({
   onMeetingUpdated,
   updateMeetingTitle,
   setAiSummary,
+  showStoredSummary,
   onOpenModelSettings,
 }: UseSummaryGenerationProps) {
   const restored = initialSummary?.meeting_id === meeting.id ? initialSummary : null;
@@ -322,6 +325,7 @@ export function useSummaryGeneration({
 
     const generationId = ++generationIdRef.current;
     activeProcessIdRef.current = null;
+    showStoredSummary();
     setSummaryStatus(isRegeneration ? 'regenerating' : 'processing');
     setSummaryError(null);
 
@@ -394,9 +398,21 @@ export function useSummaryGeneration({
     onMeetingUpdated,
     selectedTemplate,
     setAiSummary,
+    showStoredSummary,
     startSummaryPolling,
     updateMeetingTitle,
   ]);
+
+  // Stopping or a failed generation brings back the stored summary, so an open
+  // edit is stored first.
+  const saveEditAndProcess = useCallback(async (input: Parameters<typeof processSummary>[0]) => {
+    let processing: Promise<void> | undefined;
+    await leaveMeeting(() => { processing = processSummary(input); }, {
+      title: 'No new summary was started: your summary edit could not be saved',
+      action: 'Generate without saving',
+    });
+    await processing;
+  }, [processSummary]);
 
   // Helper function to fetch ALL transcripts for summary generation
   const fetchAllTranscripts = useCallback(async (meetingId: string): Promise<Transcript[]> => {
@@ -499,7 +515,7 @@ export function useSummaryGeneration({
       return;
     }
 
-    await processSummary({
+    await saveEditAndProcess({
       ...buildSummaryTranscriptPayload(allTranscripts),
       customPrompt,
     });
@@ -510,7 +526,7 @@ export function useSummaryGeneration({
     meeting.id,
     modelConfig,
     onOpenModelSettings,
-    processSummary,
+    saveEditAndProcess,
     showPreflightError,
   ]);
 
@@ -524,11 +540,11 @@ export function useSummaryGeneration({
       return;
     }
 
-    await processSummary({
+    await saveEditAndProcess({
       ...buildSummaryTranscriptPayload(allTranscripts),
       isRegeneration: true
     });
-  }, [meeting.id, fetchAllTranscripts, buildSummaryTranscriptPayload, processSummary]);
+  }, [meeting.id, fetchAllTranscripts, buildSummaryTranscriptPayload, saveEditAndProcess]);
 
   // Public API: Stop ongoing summary generation
   const handleStopGeneration = useCallback(async () => {
