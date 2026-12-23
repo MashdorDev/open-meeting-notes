@@ -964,13 +964,9 @@ pub fn run() {
             audio::permissions::request_screen_recording_permission_command,
             audio::permissions::trigger_system_audio_permission_command,
             // Database import commands
-            database::commands::check_first_launch,
             database::commands::select_legacy_database_path,
             database::commands::detect_legacy_database,
-            database::commands::check_default_legacy_database,
             database::commands::check_homebrew_database,
-            database::commands::import_and_initialize_database,
-            database::commands::initialize_fresh_database,
             // Database and Models path commands
             database::commands::get_database_directory,
             database::commands::open_database_folder,
