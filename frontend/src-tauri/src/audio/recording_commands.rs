@@ -941,7 +941,6 @@ async fn stop_recording_for_session<R: Runtime>(
         // Use FORCE FLUSH to immediately process all accumulated audio - eliminates 30s delay!
         info!("🚀 Using FORCE FLUSH to eliminate pipeline accumulation delays");
         let result = manager.stop_streams_and_force_flush().await;
-        manager.secure_folder().await;
         // Store manager back for later cleanup
         let manager_for_cleanup = Some(manager);
         (result, manager_for_cleanup)
@@ -950,10 +949,15 @@ async fn stop_recording_for_session<R: Runtime>(
         (Ok(()), None)
     };
 
-    let (stop_result, manager_for_cleanup) = stop_result;
+    let (stop_result, mut manager_for_cleanup) = stop_result;
     // Now, not after the transcript drains: whatever is said in the call
     // after Stop is not part of this meeting.
     let captions = crate::meeting_captions::stop().await;
+    // After the captions, which must not wait for a slow drive, and before
+    // anything is written to the folder.
+    if let Some(manager) = manager_for_cleanup.as_mut() {
+        manager.secure_folder().await;
+    }
     // Written before the stop result is checked, so a meeting recovered after
     // a failed stop still has them.
     let captions_folder = manager_for_cleanup.as_ref().and_then(|m| m.get_meeting_folder());
