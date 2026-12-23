@@ -29,6 +29,7 @@ export function MissingAudio({ meetingFolder, onAdded }: MissingAudioProps) {
     setAdding(true);
     try {
       await invoke('add_missing_audio', { meetingFolder });
+      toast.dismiss(`recording-audio-missing-${missingIn}`);
       setMissingIn(null);
       onAdded();
       toast.success('The missing audio was added');
