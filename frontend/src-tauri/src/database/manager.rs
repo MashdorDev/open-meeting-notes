@@ -114,8 +114,8 @@ impl DatabaseManager {
             return Err(problem);
         }
         if let Err(e) = Self::try_copy(db_path, None, &trial).await {
-            log::error!("The main file is damaged without its -wal too: {}", e);
-            if opens {
+            log::error!("The main file failed the check without its -wal too: {}", e);
+            if opens && (matches!(e, sqlx::Error::Protocol(_)) || is_damage(&e)) {
                 return Ok((Self::new(&db_path.to_string_lossy()).await?, false));
             }
             return Err(problem);
