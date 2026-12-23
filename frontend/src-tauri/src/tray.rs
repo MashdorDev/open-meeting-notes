@@ -158,14 +158,25 @@ fn start_recording_via_home<R: Runtime>(app: &AppHandle<R>) {
     set_tray_state(app, RecordingState::Starting);
 
     log::info!("Emitting start recording event from tray");
-    if let Some(window) = app.get_webview_window("main") {
-        // The page saves an open summary edit first, then loads home. A page
-        // still loading does not hear the event and finds the flag instead.
-        let _ = window.eval(
+    // The page saves an open summary edit first, then loads home. A page
+    // still loading does not hear the event and finds the flag instead.
+    let asked = app.get_webview_window("main").map(|window| {
+        window.eval(
             "if (window.dispatchEvent(new CustomEvent('start-recording-from-tray', { cancelable: true }))) \
              sessionStorage.setItem('autoStartRecording', 'true')",
-        );
+        )
+    });
+    if !matches!(asked, Some(Ok(()))) {
+        log::error!("Tray: could not ask the page to start a recording");
+        update_tray_menu(app);
     }
+}
+
+/// The home page is done with a start from its flag, whether or not a
+/// recording came of it.
+#[tauri::command]
+pub fn tray_start_finished<R: Runtime>(app: AppHandle<R>) {
+    update_tray_menu(&app);
 }
 
 /// The page stayed where it was: its summary edit could not be saved.
