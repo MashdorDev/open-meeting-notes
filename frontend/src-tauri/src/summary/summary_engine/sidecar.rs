@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, MutexGuard, RwLock};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -54,9 +54,13 @@ pub struct SidecarManager {
     /// Current model path (if loaded)
     current_model_path: Arc<RwLock<Option<PathBuf>>>,
 
-    /// Held while starting the sidecar or stopping it for idleness, so a new
-    /// request never gets a sidecar that is being stopped
+    /// Held while starting or stopping the sidecar, so a new request never
+    /// gets a sidecar that is being stopped
     lifecycle: Arc<Mutex<()>>,
+
+    /// Held for a whole request, including the stop after a cancel. Taken
+    /// before `lifecycle`, never while holding it.
+    turn: Arc<Mutex<()>>,
 
     /// Idle timeout in seconds (configurable via env var)
     idle_timeout_secs: u64,
@@ -109,6 +113,7 @@ impl SidecarManager {
             helper_binary_path,
             current_model_path: Arc::new(RwLock::new(None)),
             lifecycle: Arc::new(Mutex::new(())),
+            turn: Arc::new(Mutex::new(())),
             idle_timeout_secs,
         })
     }
@@ -268,6 +273,11 @@ impl SidecarManager {
         ))
     }
 
+    /// Wait until no other request uses the sidecar
+    pub async fn wait_for_turn(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().await
+    }
+
     /// Ensure sidecar is running, spawn if needed
     pub async fn ensure_running(&self, model_path: PathBuf) -> Result<()> {
         let _lifecycle = self.lifecycle.lock().await;
@@ -286,25 +296,20 @@ impl SidecarManager {
         self.spawn(model_path).await
     }
 
-    /// Refuse every later spawn. Call before `shutdown_for_exit`.
+    /// Refuse every later spawn. Call before the last `shutdown`.
     pub fn refuse_new_sidecars() {
         APP_EXITING.store(true, Ordering::SeqCst);
     }
 
-    /// Shut down for app exit, waiting first for a sidecar that is still starting
-    pub async fn shutdown_for_exit(&self) -> Result<()> {
-        let _lifecycle = self.lifecycle.lock().await;
-        self.shutdown().await
-    }
-
     /// Spawn the sidecar process
     async fn spawn(&self, model_path: PathBuf) -> Result<()> {
+        // Shutdown existing process if running
+        self.stop().await?;
+
+        // Checked after the stop, which can take 3s: the app may exit meanwhile
         if APP_EXITING.load(Ordering::SeqCst) {
             return Err(anyhow!("The app is closing"));
         }
-
-        // Shutdown existing process if running
-        self.shutdown().await?;
 
         log::info!("Spawning llama-helper sidecar");
         log::info!("Model path: {}", model_path.display());
@@ -329,7 +334,9 @@ impl SidecarManager {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
             const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
 
-            command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+            // Builds running next to a test starve a helper below normal priority
+            let priority = if cfg!(test) { 0 } else { BELOW_NORMAL_PRIORITY_CLASS };
+            command.creation_flags(CREATE_NO_WINDOW | priority);
         }
 
         let mut child = command
@@ -471,51 +478,28 @@ impl SidecarManager {
         }
     }
 
-    /// Gracefully shutdown the sidecar
-    /// Waits for active requests to complete before killing the process
-    pub async fn shutdown_gracefully(&self) -> Result<()> {
-        log::info!("Initiating graceful shutdown of sidecar");
-        
-        // Set shutdown flag to prevent new internal tasks
-        self.should_shutdown.store(true, Ordering::SeqCst);
-        
-        // Wait for active requests to complete
-        // We poll every 500ms
-        let start = Instant::now();
-        let max_wait = Duration::from_secs(600); // Wait up to 10 minutes for long generations
-        
-        loop {
-            let count = self.active_request_count.load(Ordering::SeqCst);
-            if count == 0 {
-                log::info!("No active requests, proceeding with shutdown");
-                break;
-            }
-            
-            if start.elapsed() > max_wait {
-                log::warn!("Timed out waiting for active requests ({} active), forcing shutdown", count);
-                break;
-            }
-            
-            log::debug!("Waiting for {} active requests to complete...", count);
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        
-        self.shutdown().await
+    /// Force shutdown the sidecar, waiting first for one that is still
+    /// starting or stopping
+    pub async fn shutdown(&self) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop().await
     }
 
-    /// Force shutdown the sidecar
-    pub async fn shutdown(&self) -> Result<()> {
+    /// Stop the sidecar. The caller holds `lifecycle`.
+    async fn stop(&self) -> Result<()> {
         // Set shutdown flag
         self.should_shutdown.store(true, Ordering::SeqCst);
+
+        // For the write too: it blocks while the pipe is full of an unread prompt
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
 
         // Send shutdown command
         if self.is_healthy() {
             let request = serde_json::json!({"type": "shutdown"}).to_string();
-            let _timeout = Duration::from_secs(5);
 
             // Try to send shutdown command, but ignore errors
             // We don't use send_request to avoid incrementing counter
-            let _ = async {
+            let _ = tokio::time::timeout_at(deadline, async {
                 let mut stdin_lock = self.stdin_writer.lock().await;
                 if let Some(stdin) = stdin_lock.as_mut() {
                     stdin.write_all(request.as_bytes()).await?;
@@ -523,14 +507,16 @@ impl SidecarManager {
                     stdin.flush().await?;
                 }
                 Ok::<(), anyhow::Error>(())
-            }.await;
+            }).await;
         }
 
         // Kill process if still running
         {
             let mut child_lock = self.child_process.lock().await;
-            if let Some(mut child) = child_lock.take() {
-                match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            // Kept until it has exited: a cancel can drop this stop halfway, and
+            // the next one must still find the child
+            if let Some(child) = child_lock.as_mut() {
+                match tokio::time::timeout_at(deadline, child.wait()).await {
                     Ok(Ok(status)) => {
                         log::info!("Sidecar exited with status: {}", status);
                     }
@@ -543,6 +529,7 @@ impl SidecarManager {
                     }
                 }
             }
+            *child_lock = None;
         }
 
         // Clear handles
@@ -597,6 +584,7 @@ impl SidecarManager {
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
             lifecycle: self.lifecycle.clone(),
+            turn: self.turn.clone(),
             idle_timeout_secs: self.idle_timeout_secs,
         };
 
@@ -646,6 +634,7 @@ impl SidecarManager {
             helper_binary_path: self.helper_binary_path.clone(),
             current_model_path: self.current_model_path.clone(),
             lifecycle: self.lifecycle.clone(),
+            turn: self.turn.clone(),
             idle_timeout_secs: self.idle_timeout_secs,
         };
 
@@ -680,7 +669,7 @@ impl SidecarManager {
                         manager.idle_timeout_secs
                     );
 
-                    if let Err(e) = manager.shutdown().await {
+                    if let Err(e) = manager.stop().await {
                         log::error!("Failed to shutdown idle sidecar: {}", e);
                     }
 
