@@ -175,6 +175,8 @@ impl SummaryProcessesRepository {
         Ok(update.rows_affected() == 1)
     }
 
+    /// Also true when this generation is already cancelled: its background task
+    /// can record that before the cancel command does.
     pub async fn update_process_cancelled(
         pool: &SqlitePool,
         meeting_id: &str,
@@ -193,7 +195,7 @@ impl SummaryProcessesRepository {
                 result = COALESCE(result_backup, result),
                 result_backup = NULL,
                 result_backup_timestamp = NULL
-            WHERE meeting_id = ? AND start_time = ? AND LOWER(status) = 'pending'
+            WHERE meeting_id = ? AND start_time = ? AND LOWER(status) IN ('pending', 'cancelled')
             "#,
         )
         .bind(now)
@@ -330,6 +332,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cancelled, ("cancelled".to_string(), previous.to_string()));
+        assert!(
+            SummaryProcessesRepository::update_process_cancelled(
+                &pool,
+                "cancelled-first",
+                cancelled_start,
+            )
+            .await
+            .unwrap()
+        );
     }
 
     #[tokio::test]

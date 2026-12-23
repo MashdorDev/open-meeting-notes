@@ -168,6 +168,18 @@ pub async fn generate_with_builtin(
         global_manager.clone().unwrap()
     };
 
+    // One request at a time: a cancelled one keeps its turn until its sidecar
+    // has stopped, and a model change never interrupts a running summary
+    let _turn = match cancellation_token {
+        Some(token) => tokio::select! {
+            turn = manager.wait_for_turn() => turn,
+            _ = token.cancelled() => {
+                return Err(anyhow!("Generation cancelled while waiting for the sidecar"));
+            }
+        },
+        None => manager.wait_for_turn().await,
+    };
+
     // Ensure sidecar is running with this model
     manager.ensure_running(model_path.clone()).await?;
 
@@ -245,20 +257,14 @@ pub async fn generate_with_builtin(
     }
 }
 
-/// Shutdown the global sidecar (graceful cleanup)
-/// Detaches the current manager and spawns a background task to drain active requests
+/// Shutdown the global sidecar in the background once the running request is done
 pub async fn shutdown_sidecar_gracefully() -> Result<()> {
-    let manager_opt = {
-        let mut global_manager = SIDECAR_MANAGER.lock().await;
-        global_manager.take()
-    };
+    let manager_opt = SIDECAR_MANAGER.lock().await.clone();
 
     if let Some(manager) = manager_opt {
-        log::info!("Detaching sidecar manager for graceful shutdown");
-
-        // Spawn background task to wait for active requests and then kill
         tokio::spawn(async move {
-            if let Err(e) = manager.shutdown_gracefully().await {
+            let _turn = manager.wait_for_turn().await;
+            if let Err(e) = manager.shutdown().await {
                 log::error!("Error during graceful shutdown: {}", e);
             }
         });
@@ -281,7 +287,7 @@ pub async fn force_shutdown_sidecar() -> Result<()> {
     if let Some(manager) = manager_opt {
         log::info!("Force shutting down sidecar for app exit");
         // Sends the shutdown command and force kills after 3s
-        manager.shutdown_for_exit().await?;
+        manager.shutdown().await?;
     }
 
     Ok(())
@@ -303,6 +309,62 @@ pub async fn is_sidecar_healthy() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A helper that answers every line, unless a `busy` file lies next to it:
+    /// then it deletes the file and is still generating when it gets stopped.
+    #[cfg(windows)]
+    const FAKE_HELPER: &str = r#"@echo off
+:next
+set /p request= || exit
+if exist "%~dp0busy" (
+  del "%~dp0busy"
+  %SystemRoot%\System32\ping.exe -n 6 127.0.0.1 >nul
+)
+echo {"type":"response","text":"done","error":null}
+goto next
+"#;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_summary_waits_for_the_helper_of_a_cancelled_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().to_path_buf();
+        let model = models::get_model_path(&app_data, "qwen3.5:2b").unwrap();
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        std::fs::write(&model, "").unwrap();
+        let busy = dir.path().join("busy");
+        std::fs::write(&busy, "").unwrap();
+        let helper = dir.path().join("helper.cmd");
+        std::fs::write(&helper, FAKE_HELPER.replace('\n', "\r\n")).unwrap();
+        std::env::set_var("OMN_LLAMA_HELPER", &helper);
+
+        let summary = |token: CancellationToken| {
+            let app_data = app_data.clone();
+            tokio::spawn(async move {
+                generate_with_builtin(&app_data, "qwen3.5:2b", "", "", Some(&token)).await
+            })
+        };
+        let cancelled = CancellationToken::new();
+        let first = summary(cancelled.clone());
+        while busy.exists() {
+            assert!(!first.is_finished(), "{:?}", first.await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // One is queued before the cancel, one starts after it and is cancelled too
+        let queued = summary(CancellationToken::new());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancelled.cancel();
+        let waiting = CancellationToken::new();
+        let given_up = summary(waiting.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waiting.cancel();
+
+        let given_up = tokio::time::timeout(Duration::from_secs(1), given_up).await;
+        assert!(given_up.expect("a waiting summary can be cancelled at once").unwrap().is_err());
+        assert!(first.await.unwrap().is_err());
+        let queued = tokio::time::timeout(Duration::from_secs(60), queued).await;
+        assert_eq!(queued.expect("no deadlock").unwrap().unwrap(), "done");
+    }
 
     #[test]
     fn test_request_serialization() {
