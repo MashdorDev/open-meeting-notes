@@ -18,7 +18,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use super::audio_processing::{audio_to_mono, resample, resample_audio};
+use super::audio_processing::{audio_to_mono, resample, resample_audio, resampled_len};
 use super::ffmpeg::find_ffmpeg_path;
 
 /// Extensions requiring ffmpeg pre-conversion (Symphonia lacks these demuxers/codecs)
@@ -140,9 +140,7 @@ fn chunked_resample_with_progress(
     }
 
     let (chunk_samples, overlap_input) = chunk_and_overlap(from_rate);
-    let ratio = to_rate as f64 / from_rate as f64;
-    let overlap_output = (overlap_input as f64 * ratio) as usize;
-    let estimated_output = (input.len() as f64 * ratio) as usize + 1024;
+    let overlap_output = resampled_len(overlap_input, from_rate, to_rate);
 
     // Build overlapping chunk boundaries
     let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
@@ -170,7 +168,7 @@ fn chunked_resample_with_progress(
         .collect();
 
     // Merge sequentially with cross-fade (order-dependent, must be serial)
-    let mut output = Vec::with_capacity(estimated_output);
+    let mut output = Vec::with_capacity(resampled_len(input.len(), from_rate, to_rate));
     for (chunk_idx, result) in resampled_chunks.into_iter().enumerate() {
         match result {
             Ok(resampled) => {
@@ -320,8 +318,7 @@ impl WhisperStream {
     fn collect_chunk(&mut self) -> Result<()> {
         if let Some(chunk) = self.running.pop_front() {
             let resampled = chunk.join().map_err(|_| anyhow!("resampling panicked"))??;
-            let overlap = (self.overlap / self.channels) as f64;
-            let fade = (overlap * (WHISPER_SAMPLE_RATE as f64 / self.sample_rate as f64)) as usize;
+            let fade = resampled_len(self.overlap / self.channels, self.sample_rate, WHISPER_SAMPLE_RATE);
             append_cross_faded(&mut self.output, &resampled, fade);
         }
         Ok(())
@@ -1096,6 +1093,46 @@ mod tests {
             "Max sample difference too large: {}",
             max_diff
         );
+    }
+
+    #[test]
+    fn resampled_audio_keeps_its_length_and_timing_across_chunks() {
+        // Steady tone plus a click near the start, at a join and near the end.
+        // Low rates keep it fast: the ratios of 48 and 44.1 kHz to 16 kHz.
+        for (rate, to_rate) in [(6_000u32, 2_000u32), (11_025, 4_000)] {
+            let (hz, to_hz, seconds) = (rate as f64, to_rate as f64, 125);
+            let clicks = [1.0, 60.05, 124.99];
+            let tone = |t: f64| 0.3 * (std::f64::consts::TAU * to_hz * 0.0275 * t).sin();
+            let mut input: Vec<f32> = (0..rate as usize * seconds).map(|i| tone(i as f64 / hz) as f32).collect();
+            for at in clicks {
+                let center = (at * hz) as usize;
+                for i in center - 60..center + 60 {
+                    input[i] += (0.6 * (-0.5 * ((i as f64 / hz - at) * to_hz / 2.4).powi(2)).exp()) as f32;
+                }
+            }
+
+            let output = chunked_resample_with_progress(&input, rate, to_rate, None);
+            assert_eq!(output.len(), seconds * to_rate as usize, "{rate} Hz");
+
+            // What is left without the tone is the clicks, each in its place.
+            let rest: Vec<f32> = output.iter().enumerate().map(|(i, s)| (*s as f64 - tone(i as f64 / to_hz)).abs() as f32).collect();
+            for at in clicks {
+                let center = (at * to_hz).round() as usize;
+                assert!(rest[center] > 0.4, "{rate} Hz: no click at {at} s");
+            }
+            // The tone starts and stops abruptly, so skip the first and last 80 samples.
+            for i in 80..rest.len() - 80 {
+                let near_click = clicks.iter().any(|at| (i as f64 - at * to_hz).abs() < 64.0);
+                assert!(near_click || rest[i] < 0.05, "{rate} Hz: off by {} at sample {i}", rest[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn short_audio_keeps_its_length() {
+        for (rate, len, expected) in [(48_000, 1, 0), (48_000, 960, 320), (44_100, 44_100, 16_000), (8_000, 100, 200)] {
+            assert_eq!(resample_audio(&vec![0.1; len], rate, 16_000).len(), expected, "{len} samples at {rate} Hz");
+        }
     }
 
     #[test]
