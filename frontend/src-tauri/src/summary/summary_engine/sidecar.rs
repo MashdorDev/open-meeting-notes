@@ -336,6 +336,11 @@ impl SidecarManager {
             .spawn()
             .with_context(|| format!("Failed to spawn llama-helper at {:?}", self.helper_binary_path))?;
 
+        #[cfg(target_os = "windows")]
+        if let Some(Err(e)) = child.raw_handle().map(crate::windows_process::end_with_app) {
+            log::warn!("llama-helper may keep running if the app is killed: {}", e);
+        }
+
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("Failed to get stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("Failed to get stdout"))?;
 
