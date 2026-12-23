@@ -516,6 +516,11 @@ pub fn audio_to_mono(audio: &[f32], channels: u16) -> Vec<f32> {
     mono_samples
 }
 
+/// Samples that `len` samples become at another rate.
+pub fn resampled_len(len: usize, from_sample_rate: u32, to_sample_rate: u32) -> usize {
+    (len as f64 * to_sample_rate as f64 / from_sample_rate as f64).round() as usize
+}
+
 /// High-quality audio resampling with adaptive parameters based on sample rate ratio
 ///
 /// This function automatically selects the best resampling parameters based on:
@@ -594,21 +599,27 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
         window: WindowFunction::BlackmanHarris2,  // Best window for audio
     };
 
+    // The resampler holds back the last half filter length (5 ms at 48 kHz)
+    // until more input arrives, so silence pushes it out.
+    let mut padded = Vec::with_capacity(input.len() + sinc_len);
+    padded.extend_from_slice(input);
+    padded.resize(input.len() + sinc_len, 0.0);
+
     let mut resampler = SincFixedIn::<f32>::new(
         ratio,
         2.0,  // Maximum relative deviation
         params,
-        input.len(),
+        padded.len(),
         1,    // Mono
     )?;
 
-    let waves_in = vec![input.to_vec()];
-    let waves_out = resampler.process(&waves_in, None)?;
+    let mut output = resampler.process(&[padded], None)?.swap_remove(0);
+    output.truncate(resampled_len(input.len(), from_sample_rate, to_sample_rate));
 
     debug!("Resampling complete: {} samples → {} samples",
-           input.len(), waves_out[0].len());
+           input.len(), output.len());
 
-    Ok(waves_out.into_iter().next().unwrap())
+    Ok(output)
 }
 
 // Alias for compatibility with existing code
