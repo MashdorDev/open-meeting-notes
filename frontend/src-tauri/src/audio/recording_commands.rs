@@ -949,10 +949,15 @@ async fn stop_recording_for_session<R: Runtime>(
         (Ok(()), None)
     };
 
-    let (stop_result, manager_for_cleanup) = stop_result;
+    let (stop_result, mut manager_for_cleanup) = stop_result;
     // Now, not after the transcript drains: whatever is said in the call
     // after Stop is not part of this meeting.
     let captions = crate::meeting_captions::stop().await;
+    // After the captions, which must not wait for a slow drive, and before
+    // anything is written to the folder.
+    if let Some(manager) = manager_for_cleanup.as_mut() {
+        manager.secure_folder().await;
+    }
     // Written before the stop result is checked, so a meeting recovered after
     // a failed stop still has them.
     let captions_folder = manager_for_cleanup.as_ref().and_then(|m| m.get_meeting_folder());
@@ -1273,8 +1278,6 @@ async fn stop_recording_for_session<R: Runtime>(
     let (meeting_folder, meeting_name) = if let Some(mut manager) = manager_for_cleanup {
         info!("🧹 Performing final cleanup and saving recording data");
 
-        // Extract meeting info BEFORE async operations
-        let meeting_folder = manager.get_meeting_folder();
         let meeting_name = manager.get_meeting_name();
         let (kept, folds) = crate::diarization::voiceprints::fold_single_line_voices(std::mem::take(&mut voiceprints));
         voiceprints = kept;
@@ -1300,6 +1303,8 @@ async fn stop_recording_for_session<R: Runtime>(
             }
         }
 
+        // After the save, which can still move the recording to another folder.
+        let meeting_folder = manager.get_meeting_folder();
         if let (Some(folder), false) = (&meeting_folder, own_voice.is_empty()) {
             match crate::diarization::voiceprints::write_own_voice(folder, &own_voice) {
                 Ok(()) => info!("Moved {} call-side voices that were the user to the mic side", own_voice.len()),

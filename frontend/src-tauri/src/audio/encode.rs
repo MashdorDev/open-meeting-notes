@@ -36,6 +36,7 @@ pub fn encode_single_audio(
     let mut command = Command::new(ffmpeg_path);
     command
         .args([
+            "-y",
             "-f",
             "f32le",
             "-ar",
