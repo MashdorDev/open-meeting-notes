@@ -217,31 +217,29 @@ export function useRecordingStart(
           setIsAutoStarting(true);
           sessionStorage.removeItem('autoStartRecording'); // Clear the flag
 
-          // Check the selected transcription model before starting.
-          const modelReady = await checkModelReady();
-          if (!modelReady) {
-            const isDownloading = await checkIfModelDownloading();
-            if (isDownloading) {
-              toast.info('Model download in progress', {
-                description: 'Please wait for the transcription model to finish downloading before recording.',
-                duration: 5000,
-              });
-              Analytics.trackButtonClick('start_recording_blocked_downloading', 'sidebar_auto');
-            } else {
-              toast.error('Transcription model not ready', {
-                description: 'Please download a transcription model before recording.',
-                duration: 5000,
-              });
-              showModal?.('modelSelector', 'Transcription model setup required');
-              Analytics.trackButtonClick('start_recording_blocked_missing', 'sidebar_auto');
-            }
-            setStatus(RecordingStatus.IDLE);
-            setIsAutoStarting(false);
-            return;
-          }
-
-          // Start the actual backend recording
           try {
+            // Check the selected transcription model before starting.
+            const modelReady = await checkModelReady();
+            if (!modelReady) {
+              const isDownloading = await checkIfModelDownloading();
+              if (isDownloading) {
+                toast.info('Model download in progress', {
+                  description: 'Please wait for the transcription model to finish downloading before recording.',
+                  duration: 5000,
+                });
+                Analytics.trackButtonClick('start_recording_blocked_downloading', 'sidebar_auto');
+              } else {
+                toast.error('Transcription model not ready', {
+                  description: 'Please download a transcription model before recording.',
+                  duration: 5000,
+                });
+                showModal?.('modelSelector', 'Transcription model setup required');
+                Analytics.trackButtonClick('start_recording_blocked_missing', 'sidebar_auto');
+              }
+              setStatus(RecordingStatus.IDLE);
+              return;
+            }
+
             // Generate meeting title
             const generatedMeetingTitle = generateMeetingTitle();
 
@@ -284,6 +282,8 @@ export function useRecordingStart(
             Analytics.trackButtonClick('start_recording_error', 'sidebar_auto');
           } finally {
             setIsAutoStarting(false);
+            // Started or not: a tray start waits for this.
+            void invoke('tray_start_finished').catch(console.error);
           }
         }
       }
