@@ -5,9 +5,8 @@
 //! can be restored. Any failure leaves the live text as it was.
 
 use super::decoder::decode_to_whisper_format;
-use super::incremental_saver::missing_audio_folder;
 use super::retranscription::{
-    find_audio_file, split_long_segments, RetranscriptionGuard,
+    find_complete_audio, split_long_segments, RetranscriptionGuard,
     VAD_REDEMPTION_TIME_MS,
 };
 use super::transcription::word_fixes::{apply as apply_word_fixes, bare, WordFix};
@@ -213,17 +212,13 @@ async fn has_both_sources(pool: &SqlitePool, meeting_id: &str) -> Result<bool> {
 }
 
 async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path, fixes: &[WordFix]) -> Result<usize> {
-    // A line that is partly in the silent part would get only its audible words.
-    if missing_audio_folder(folder)?.is_some() {
-        return Err(anyhow!("part of the recording is silent, add the missing audio first"));
-    }
+    let audio_path = find_complete_audio(folder)?;
     // Resolved before decoding so a missing model fails early.
     let full_precision = full_precision_dir().await?;
     let int8 = match full_precision {
         Some(_) => None,
         None => Some(int8_dir().await?),
     };
-    let audio_path = find_audio_file(folder)?;
 
     stop_if_needed().await?;
     let samples = tokio::task::spawn_blocking(move || -> Result<Vec<f32>> {
