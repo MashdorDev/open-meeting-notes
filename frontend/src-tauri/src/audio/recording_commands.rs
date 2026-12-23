@@ -548,7 +548,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         )
     });
     manager.set_meeting_name(Some(effective_meeting_name));
-    manager.set_save_folder(super::recording_preferences::recordings_folder(&app).await);
+    manager.set_save_folder(super::recording_preferences::recordings_folder(&app).await, &app);
 
     #[cfg(target_os = "linux")]
     {
@@ -767,7 +767,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
         )
     });
     manager.set_meeting_name(Some(effective_meeting_name));
-    manager.set_save_folder(super::recording_preferences::recordings_folder(&app).await);
+    manager.set_save_folder(super::recording_preferences::recordings_folder(&app).await, &app);
 
     #[cfg(target_os = "linux")]
     {
@@ -1554,9 +1554,9 @@ pub async fn get_transcript_history() -> Result<Vec<crate::audio::recording_save
     }
 }
 
-/// The folder of the recording in progress, if it has one.
-pub fn current_meeting_folder() -> Option<std::path::PathBuf> {
-    RECORDING_MANAGER.lock().unwrap_or_else(|p| p.into_inner()).as_ref()?.get_meeting_folder()
+/// The folder of the recording in progress; it follows a move to another folder.
+pub fn current_meeting_folder() -> Option<super::recording_saver::MeetingFolder> {
+    RECORDING_MANAGER.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|m| m.meeting_folder_handle())
 }
 
 /// Get meeting name from current recording session

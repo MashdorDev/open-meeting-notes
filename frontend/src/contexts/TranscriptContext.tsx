@@ -212,6 +212,21 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // Crash recovery looks in this folder, so it follows a recording that moved.
+  useEffect(() => {
+    const unlisten = listen<{ meeting_folder?: string }>('recordings-folder-fallback', async ({ payload }) => {
+      const meetingId = currentMeetingIdRef.current;
+      if (!meetingId || !payload.meeting_folder) return;
+      try {
+        const metadata = await indexedDBService.getMeetingMetadata(meetingId);
+        if (metadata) await indexedDBService.saveMeetingMetadata({ ...metadata, folderPath: payload.meeting_folder });
+      } catch (error) {
+        console.error('Failed to update the meeting folder:', error);
+      }
+    });
+    return () => { unlisten.then(fn => fn()).catch(console.error); };
+  }, []);
+
   // Main transcript buffering logic with sequence_id ordering
   useEffect(() => {
     let cancelled = false;
