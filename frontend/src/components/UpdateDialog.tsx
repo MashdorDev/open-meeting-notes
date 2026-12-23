@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from './ui/dialog';
 import { Button } from './ui/button';
+import { leaveMeeting } from '@/lib/leave-meeting';
 import { updateService, UpdateInfo, UpdateProgress } from '@/services/updateService';
 import { toast } from 'sonner';
 
@@ -43,6 +44,31 @@ export function UpdateDialog({ open, onOpenChange, updateInfo, isRecording, onDo
   const recordingNow = async () =>
     recordingRef.current || (await invoke<boolean>('is_recording').catch(() => false));
 
+  const showFailure = (err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('Update failed:', err);
+    setError(`Update failed: ${message}`);
+    toast.error('Update failed', { description: message });
+    setBusy(false);
+  };
+
+  // On Windows the installer ends the process without the app's own quit.
+  const install = async () => {
+    try {
+      // A recording can start during a long download (tray, call detection).
+      if (await recordingNow()) {
+        const message = 'A recording started. The update installs after it is saved.';
+        setError(message);
+        toast.info(message);
+        setBusy(false);
+        return;
+      }
+      await updateService.installAndRelaunch();
+    } catch (err: unknown) {
+      showFailure(err);
+    }
+  };
+
   const handleInstall = async () => {
     setError(null);
     if (await recordingNow()) {
@@ -59,19 +85,17 @@ export function UpdateDialog({ open, onOpenChange, updateInfo, isRecording, onDo
         setReady(true);
         onDownloaded?.();
       }
-      // A recording can start during a long download (tray, call detection).
-      if (await recordingNow()) {
-        setError('A recording started. The update installs after it is saved.');
+      const left = await leaveMeeting(() => void install(), {
+        title: 'The update was not installed: your summary edit could not be saved',
+        action: 'Install without saving',
+      });
+      if (!left) {
+        // The open dialog blocks clicks on the notice.
         setBusy(false);
-        return;
+        onOpenChange(false);
       }
-      await updateService.installAndRelaunch();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error('Update failed:', err);
-      setError(`Update failed: ${message}`);
-      toast.error('Update failed', { description: message });
-      setBusy(false);
+      showFailure(err);
     }
   };
 

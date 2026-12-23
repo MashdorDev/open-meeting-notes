@@ -128,6 +128,7 @@ export default function PageContent({
     onMeetingUpdated,
     updateMeetingTitle: meetingData.updateMeetingTitle,
     setAiSummary: meetingData.showSummary,
+    showStoredSummary: meetingData.showStoredSummary,
     onOpenModelSettings: handleOpenModelSettings,
   });
 

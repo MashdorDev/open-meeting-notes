@@ -1,4 +1,6 @@
 use crate::audio::recording_commands::StopOutcome;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tauri::{
     Emitter,
     menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
@@ -49,10 +51,43 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
             }
         }
         "check_updates" => check_updates_handler(app),
-        "quit" => app.exit(0),
+        "quit" => quit_handler(app),
         _ => {}
     }
 }
+
+/// Longer than the 5 s SQLite waits for a locked database, so a save that
+/// fails that way can still say so.
+const QUIT_WAIT: Duration = Duration::from_secs(6);
+static QUIT_REQUEST: AtomicU64 = AtomicU64::new(0);
+
+/// The page saves an open summary edit, then exits the app. A page that does
+/// not answer in time does not keep the app open.
+fn quit_handler<R: Runtime>(app: &AppHandle<R>) {
+    let request = QUIT_REQUEST.fetch_add(1, Ordering::SeqCst) + 1;
+    let asked = app
+        .get_webview_window("main")
+        .map(|window| window.eval("window.dispatchEvent(new CustomEvent('quit-from-tray'))"));
+    if !matches!(asked, Some(Ok(()))) {
+        return app.exit(0);
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(QUIT_WAIT).await;
+        if QUIT_REQUEST.load(Ordering::SeqCst) == request {
+            log::warn!("Tray: the page did not answer Quit, exiting without it");
+            app.exit(0);
+        }
+    });
+}
+
+/// The summary edit could not be saved: the page asks whether to quit anyway.
+#[tauri::command]
+pub fn tray_quit_blocked<R: Runtime>(app: AppHandle<R>) {
+    QUIT_REQUEST.fetch_add(1, Ordering::SeqCst);
+    focus_main_window(&app);
+}
+
 fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
     focus_main_window(app);
     let app_clone = app.clone();
@@ -124,8 +159,12 @@ fn start_recording_via_home<R: Runtime>(app: &AppHandle<R>) {
 
     log::info!("Emitting start recording event from tray");
     if let Some(window) = app.get_webview_window("main") {
-        // The page saves an open summary edit first, then loads home.
-        let _ = window.eval("window.dispatchEvent(new CustomEvent('start-recording-from-tray'))");
+        // The page saves an open summary edit first, then loads home. A page
+        // still loading does not hear the event and finds the flag instead.
+        let _ = window.eval(
+            "if (window.dispatchEvent(new CustomEvent('start-recording-from-tray', { cancelable: true }))) \
+             sessionStorage.setItem('autoStartRecording', 'true')",
+        );
     }
 }
 

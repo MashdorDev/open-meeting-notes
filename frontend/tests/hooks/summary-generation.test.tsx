@@ -17,7 +17,7 @@ afterAll(() => {
 mock.module('next/navigation', () => ({ usePathname: () => '/meeting-details', useRouter: () => ({}) }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({ useRecordingState: () => ({ isRecording: false }) }));
 const notify = mock(() => {});
-mock.module('sonner', () => ({ toast: { info: notify, error: notify, success: notify, warning: notify } }));
+mock.module('sonner', () => ({ toast: { info: notify, error: notify, success: notify, warning: notify, dismiss: notify } }));
 const trackCompletion = mock(async (..._args: Parameters<typeof originalAnalytics.default.trackSummaryGenerationCompleted>) => {});
 mock.module('../../src/lib/analytics', () => ({ default: {
   trackBackendConnection() {}, trackSummaryGenerationStarted: async () => {},
@@ -42,6 +42,7 @@ mock.module('../../src/lib/summary-language-preferences', () => ({
   readMeetingSummaryLanguage: async () => ({ language: 'en', storage: 'metadata' }),
 }));
 const { SidebarProvider, useSidebar } = await import('../../src/components/Sidebar/SidebarProvider');
+const { trackUnsavedSummary } = await import('../../src/lib/leave-meeting');
 const { useSummaryGeneration } = await import('../../src/hooks/meeting-details/useSummaryGeneration');
 
 const response = (overrides: Partial<SummaryProcessResponse> = {}): SummaryProcessResponse => ({
@@ -49,6 +50,7 @@ const response = (overrides: Partial<SummaryProcessResponse> = {}): SummaryProce
   data: null, error: null, meetingName: 'Meeting A', ...overrides,
 });
 let configuredModel = 'test';
+let storedSummary: MeetingSummary | null = null;
 let state: ReturnType<typeof useSummaryGeneration>;
 function Status({ initialSummary, meetingId = 'meeting-a' }: {
   initialSummary: SummaryProcessResponse; meetingId?: string;
@@ -60,6 +62,7 @@ function Status({ initialSummary, meetingId = 'meeting-a' }: {
     transcripts: [], modelConfig: { provider: 'ollama', model: configuredModel, whisperModel: 'base' },
     isModelConfigLoading: false, selectedTemplate: 'daily_standup',
     setAiSummary, updateMeetingTitle, initialSummary,
+    showStoredSummary: () => setAiSummary(storedSummary),
   });
   return <output>{state.summaryStatus}:{state.summaryError}:{title}:{JSON.stringify(summary)}</output>;
 }
@@ -77,6 +80,7 @@ beforeEach(() => {
   });
   renderer = undefined as unknown as ReactTestRenderer;
   configuredModel = 'test';
+  storedSummary = null;
   timers.clear(); notify.mockClear(); trackCompletion.mockClear(); invoke.mockClear();
   getSummary = async () => response();
   startProcess = async () => ({ process_id: 'attempt-a' });
@@ -235,6 +239,36 @@ describe('summary state restored when returning to a meeting', () => {
     expect(state.summaryStatus).toBe('idle');
     expect(text()).not.toContain('Wrong meeting');
     expect(notify).not.toHaveBeenCalled();
+  });
+
+  test('Generate saves an open edit first, and Stop shows the saved edit', async () => {
+    await show(response({ status: 'completed', data: { markdown: 'Before the edit' } }));
+    let unsaved = true;
+    const untrack = trackUnsavedSummary({
+      isUnsaved: () => unsaved,
+      save: async () => {
+        expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(false);
+        storedSummary = { markdown: 'After the edit' } as MeetingSummary;
+        unsaved = false;
+      },
+    });
+    await act(async () => state.handleGenerateSummary());
+    expect(state.summaryStatus).toBe('processing');
+    await act(async () => state.handleStopGeneration());
+    untrack();
+    expect(text()).toContain('After the edit');
+  });
+
+  test('Generate does not start when the open edit cannot be saved', async () => {
+    await show(response({ status: 'completed', data: { markdown: 'Before the edit' } }));
+    const untrack = trackUnsavedSummary({
+      isUnsaved: () => true,
+      save: async () => { throw new Error('Database is locked'); },
+    });
+    await act(async () => state.handleGenerateSummary());
+    untrack();
+    expect(state.summaryStatus).toBe('completed');
+    expect(invoke.mock.calls.some(([command]) => command === 'api_process_transcript')).toBe(false);
   });
 
   test('leaving before the start response arrives keeps the backend job running for a later visit', async () => {

@@ -67,7 +67,7 @@ function SummaryView(props: any) {
   summaryState = useSummaryGeneration({
     meeting: props.meeting, initialSummary: props.initialSummary, transcripts: data.transcripts,
     modelConfig: { provider: 'ollama', model: 'test', whisperModel: 'base' }, isModelConfigLoading: false,
-    selectedTemplate: 'daily_standup', setAiSummary: data.showSummary, updateMeetingTitle: data.updateMeetingTitle,
+    selectedTemplate: 'daily_standup', setAiSummary: data.showSummary, showStoredSummary: data.showStoredSummary, updateMeetingTitle: data.updateMeetingTitle,
   });
   refresh = props.onRefetchTranscripts;
   useEffect(() => { mounts += 1; }, []);
