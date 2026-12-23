@@ -61,6 +61,8 @@ pub mod state;
 pub mod spark_import;
 pub mod summary;
 pub mod sync;
+#[cfg(target_os = "windows")]
+mod session_end;
 mod sync_files;
 pub mod tray;
 pub mod utils;
@@ -641,6 +643,9 @@ pub fn run() {
 
             call_hud::init(_app.handle());
             call_detect::start(_app.handle().clone());
+
+            #[cfg(target_os = "windows")]
+            session_end::init(_app.handle());
 
             // Initialize system tray
             if let Err(e) = tray::create_tray(_app.handle()) {

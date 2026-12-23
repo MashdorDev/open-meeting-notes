@@ -31,10 +31,32 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .on_menu_event(|app, event| handle_menu_event(app, event.id.as_ref()))
         .build(app)?;
 
+    #[cfg(target_os = "macos")]
+    if let Err(e) = use_tray_quit_in_app_menu(app) {
+        log::error!("Failed to set up Quit in the app menu: {}", e);
+    }
+
     // Update tray menu with actual recording state after creation
     update_tray_menu(app);
 
     Ok(())
+}
+
+/// Cmd+Q on the standard Quit item ends the process before the page can save an
+/// open summary edit. The tray's menu handler also gets the app menu's events.
+#[cfg(target_os = "macos")]
+fn use_tray_quit_in_app_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let Some(menu) = app.menu() else { return Ok(()) };
+    let items = menu.items()?;
+    let Some(app_menu) = items.first().and_then(|item| item.as_submenu()) else {
+        return Ok(());
+    };
+    let quit = MenuItemBuilder::with_id("quit", format!("Quit {}", app.package_info().name))
+        .accelerator("Cmd+Q")
+        .build(app)?;
+    // Quit is the last item of the default menu.
+    app_menu.remove_at(app_menu.items()?.len() - 1)?;
+    app_menu.append(&quit)
 }
 
 fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
