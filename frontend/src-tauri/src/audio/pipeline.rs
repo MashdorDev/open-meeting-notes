@@ -749,6 +749,10 @@ const MIN_REPLY_MS: f64 = 200.0;
 /// noise. Shorter, it can be a reply the VAD misses (it needs 250 ms).
 const MAX_UNCONFIRMED_REPLY_MS: f64 = 2_000.0;
 
+/// Share of a stretch that must be loud when the system VAD found no speech.
+/// Replies measured 0.4 and up; typing is a few clicks spread out.
+const MIN_REPLY_LOUD_SHARE: f64 = 0.33;
+
 /// Quiet after which the next sound is a reply of its own.
 const REPLY_GAP_MS: f64 = 1_000.0;
 
@@ -777,16 +781,25 @@ fn reply_ranges(system: &[f32], has_vad_speech: bool) -> Vec<std::ops::Range<usi
             _ => runs.push((i, i, 1)),
         }
     }
-    runs.into_iter()
+    let mut ranges: Vec<std::ops::Range<usize>> = runs
+        .into_iter()
         .filter(|&(first, last, loud)| {
-            ms(loud) >= MIN_REPLY_MS && (has_vad_speech || ms(last + 1 - first) <= MAX_UNCONFIRMED_REPLY_MS)
+            let span_ms = ms(last + 1 - first);
+            ms(loud) >= MIN_REPLY_MS
+                && (has_vad_speech
+                    || (span_ms <= MAX_UNCONFIRMED_REPLY_MS && ms(loud) >= span_ms * MIN_REPLY_LOUD_SHARE))
         })
         .map(|(first, last, _)| {
             let start = (first * REPLY_FRAME_SAMPLES).saturating_sub(PRE_SPEECH_PAD_MS as usize * 16);
             let end = (last + 1) * REPLY_FRAME_SAMPLES + POST_SPEECH_PAD_MS as usize * 16;
             start..end.min(system.len())
         })
-        .collect()
+        .collect();
+    // Speech the VAD heard below the level used here: a quiet talker.
+    if has_vad_speech && ranges.is_empty() {
+        ranges.push(0..system.len());
+    }
+    ranges
 }
 
 /// The clips for a segment that is the local user's: the mic alone, and each
@@ -1663,6 +1676,13 @@ mod mic_segment_tests {
     fn clicks_and_noise_are_not_replies() {
         assert_eq!(parts(&[(3_000, 0.0), (120, 0.2), (2_880, 0.0)], 0.0).len(), 1);
         assert_eq!(parts(&[(6_000, 0.005)], 0.0).len(), 1);
+        let typing: Vec<(usize, f32)> = (0..8).flat_map(|_| [(30, 0.2), (210, 0.0)]).chain([(4_080, 0.0)]).collect();
+        assert_eq!(parts(&typing, 0.0).len(), 1);
+    }
+
+    #[test]
+    fn quiet_speech_the_vad_heard_is_sent() {
+        assert_eq!(shape(&parts(&[(6_000, 0.005)], 0.18))[1..], [(DeviceType::System, 0, 6_000)]);
     }
 
     #[test]
