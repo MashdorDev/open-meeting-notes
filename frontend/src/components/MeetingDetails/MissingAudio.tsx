@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { useConfig } from '@/contexts/ConfigContext';
 
 interface MissingAudioProps {
   meetingFolder: string;
@@ -12,6 +13,7 @@ interface MissingAudioProps {
 
 /** Offers to add audio left on a lost drive; renders nothing when none is missing. */
 export function MissingAudio({ meetingFolder, onAdded }: MissingAudioProps) {
+  const { transcriptModelConfig } = useConfig();
   const [missingIn, setMissingIn] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
 
@@ -32,7 +34,11 @@ export function MissingAudio({ meetingFolder, onAdded }: MissingAudioProps) {
       toast.dismiss(`recording-audio-missing-${missingIn}`);
       setMissingIn(null);
       onAdded();
-      toast.success('The missing audio was added');
+      // The stop pass skips a recording with missing audio.
+      toast.success('The missing audio was added', transcriptModelConfig.provider === 'parakeet' ? {
+        description: 'The transcript still has the text written live. Choose Improve to transcribe the complete recording again.',
+        duration: 15000,
+      } : undefined);
     } catch (error) {
       console.error('Failed to add the missing audio:', error);
       toast.error('Could not add the missing audio', { description: String(error) });

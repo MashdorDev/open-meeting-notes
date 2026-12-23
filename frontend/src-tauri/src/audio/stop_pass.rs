@@ -5,6 +5,7 @@
 //! can be restored. Any failure leaves the live text as it was.
 
 use super::decoder::decode_to_whisper_format;
+use super::incremental_saver::missing_audio_folder;
 use super::retranscription::{
     find_audio_file, split_long_segments, RetranscriptionGuard,
     VAD_REDEMPTION_TIME_MS,
@@ -212,6 +213,10 @@ async fn has_both_sources(pool: &SqlitePool, meeting_id: &str) -> Result<bool> {
 }
 
 async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path, fixes: &[WordFix]) -> Result<usize> {
+    // A line that is partly in the silent part would get only its audible words.
+    if missing_audio_folder(folder)?.is_some() {
+        return Err(anyhow!("part of the recording is silent, add the missing audio first"));
+    }
     // Resolved before decoding so a missing model fails early.
     let full_precision = full_precision_dir().await?;
     let int8 = match full_precision {
@@ -630,5 +635,18 @@ mod tests {
         assert!(!has_both_sources(&pool, "room").await.unwrap());
         assert!(!has_both_sources(&pool, "old").await.unwrap());
         assert!(!has_both_sources(&pool, "missing").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_live_text_stays_while_audio_is_missing() {
+        let folder = tempfile::tempdir().unwrap();
+        let checkpoints = folder.path().join(".checkpoints");
+        std::fs::create_dir(&checkpoints).unwrap();
+        let parts = serde_json::json!([{ "path": "gone/.checkpoints/audio_chunk_000.mp4", "samples": 48000 }]);
+        std::fs::write(checkpoints.join("earlier_parts.json"), parts.to_string()).unwrap();
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+
+        let error = run(&pool, "meeting", folder.path(), &[]).await.unwrap_err().to_string();
+        assert!(error.contains("add the missing audio first"), "{error}");
     }
 }
