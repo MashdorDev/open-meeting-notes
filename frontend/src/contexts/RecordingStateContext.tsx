@@ -275,7 +275,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       toast.warning('Your recordings folder cannot be used', {
         id: 'recordings-folder-fallback',
         description: payload.meeting_folder
-          ? `${payload.chosen} stopped working. This meeting is now saved in ${payload.used}. Audio from before that is added if the folder is back when you stop.`
+          ? `${payload.chosen} stopped working at ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}. The meeting recorded at that time is saved in ${payload.used}. Audio from before that is added if the folder is back by the end of the meeting.`
           : `${payload.chosen} is missing or read-only. New meetings are saved in ${payload.used} instead.`,
         duration: Infinity,
       });
