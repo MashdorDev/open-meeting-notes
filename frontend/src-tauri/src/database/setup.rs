@@ -20,14 +20,22 @@ pub async fn initialize_database_on_startup(app: &AppHandle) {
             "Your meetings could not be opened",
             "The meetings database (meeting_minutes.sqlite) could not be opened. It has not \
              been deleted, but new meetings cannot be saved until it opens.\n\n\
-             Close other programs that may be using it and restart the app. If that does not \
-             help, the file may be damaged: to start with an empty list, quit the app and move \
+             Close other programs that may be using it, check that the disk has free space, \
+             and restart the app. If that does not help, the file may be damaged: to start with an empty list, quit the app and move \
              the files that start with meeting_minutes.sqlite out of the folder.",
         );
     }
 }
 
 async fn open_database(app: &AppHandle) -> Result<(), String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let kept_orphan = DatabaseManager::keep_orphan_wal(&data_dir.join("meeting_minutes.sqlite"))
+        .await
+        .map_err(|e| format!("Failed to keep the -wal file: {}", e))?;
+    if kept_orphan {
+        show_set_aside_message(app);
+    }
+
     let is_first_launch = DatabaseManager::is_first_launch(app)
         .await
         .map_err(|e| format!("Failed to check first launch status: {}", e))?;
@@ -43,18 +51,22 @@ async fn open_database(app: &AppHandle) -> Result<(), String> {
     app.manage(AppState { db_manager });
     info!("Database initialized successfully");
     if set_aside {
-        show_message(
-            app,
-            MessageDialogKind::Warning,
-            "Your newest meetings may be missing",
-            "The meetings database was damaged. The app opened it without its newest changes, \
-             so the last meetings or edits may be missing.\n\n\
-             Nothing was deleted. The damaged files are in the data folder, with names that \
-             start with meeting_minutes.sqlite.damaged. Keep them: the missing meetings may \
-             still be in there.",
-        );
+        show_set_aside_message(app);
     }
     Ok(())
+}
+
+fn show_set_aside_message(app: &AppHandle) {
+    show_message(
+        app,
+        MessageDialogKind::Warning,
+        "Your newest meetings may be missing",
+        "The meetings database was damaged. The app opened it without its newest changes, \
+         so the last meetings or edits may be missing.\n\n\
+         Nothing was deleted. The damaged files are in the data folder, with names that \
+         start with meeting_minutes.sqlite.damaged. Keep them: the missing meetings may \
+         still be in there.",
+    );
 }
 
 async fn create_first_database(app: &AppHandle) -> Result<(), String> {
