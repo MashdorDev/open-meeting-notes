@@ -577,6 +577,8 @@ impl RecordingManager {
         self.recording_saver.set_on_moved(move |old, new| {
             let _ = tauri::Emitter::emit(&app, "recordings-folder-fallback", serde_json::json!({
                 "chosen": old.parent(), "used": new.parent(), "meeting_folder": new,
+                // Only made when audio is saved.
+                "saves_audio": new.join(".checkpoints").is_dir(),
             }));
         });
     }
