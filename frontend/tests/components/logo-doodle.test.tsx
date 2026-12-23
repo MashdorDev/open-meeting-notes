@@ -5,6 +5,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 // Load originals before mocking, then load consumers after their native/UI boundaries are mocked.
 const originals = await Promise.all([
   '@tauri-apps/api/core',
+  '@tauri-apps/api/event',
   '../../src/components/ui/dialog',
   '../../src/components/About',
   'next/image',
@@ -24,6 +25,7 @@ mock.module('@tauri-apps/api/core', () => ({
   convertFileSrc: (path: string) => `asset://localhost${path}`,
   invoke,
 }));
+mock.module('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
 const Container = ({ children }: { children?: React.ReactNode }) => <div>{children}</div>;
 mock.module('../../src/components/ui/dialog', () => ({
   Dialog: Container, DialogContent: Container, DialogTitle: Container, DialogTrigger: Container,
