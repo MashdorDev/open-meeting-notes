@@ -45,7 +45,6 @@ interface OnboardingContextType {
   summaryModelProgressInfo: SummaryModelProgressInfo;
   selectedSummaryModel: string;
   recommendedSummaryModel: string;
-  databaseExists: boolean;
   isBackgroundDownloading: boolean;
   // Permissions
   permissions: OnboardingPermissions;
@@ -58,7 +57,6 @@ interface OnboardingContextType {
   setParakeetDownloaded: (value: boolean) => void;
   setSummaryModelDownloaded: (value: boolean) => void;
   setSelectedSummaryModel: (value: string) => void;
-  setDatabaseExists: (value: boolean) => void;
   setPermissionStatus: (permission: keyof OnboardingPermissions, status: PermissionStatus) => void;
   setPermissionsSkipped: (skipped: boolean) => void;
   completeOnboarding: () => Promise<void>;
@@ -95,7 +93,6 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
   });
   const [selectedSummaryModel, setSelectedSummaryModel] = useState<string>('');
   const [recommendedSummaryModel, setRecommendedSummaryModel] = useState<string>('');
-  const [databaseExists, setDatabaseExists] = useState(false);
   const [isBackgroundDownloading, setIsBackgroundDownloading] = useState(false);
 
   // Permissions state
@@ -147,52 +144,10 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
       });
   };
 
-  // Load status on mount and initialize database
+  // Load status on mount
   useEffect(() => {
     loadOnboardingStatus();
-    checkDatabaseStatus();
-    initializeDatabaseInBackground();
   }, []);
-
-  // Initialize database silently in background (moved from SetupOverviewStep)
-  const initializeDatabaseInBackground = async () => {
-    try {
-      console.log('[OnboardingContext] Starting background database initialization');
-      const isFirstLaunch = await invoke<boolean>('check_first_launch');
-
-      if (!isFirstLaunch) {
-        console.log('[OnboardingContext] Database exists, skipping initialization');
-        setDatabaseExists(true);
-        return;
-      }
-
-      // First launch - attempt auto-detection and import
-      await performAutoDetection();
-    } catch (error) {
-      console.error('[OnboardingContext] Database initialization failed:', error);
-      // Don't throw - database init failure shouldn't block onboarding
-    }
-  };
-
-  const performAutoDetection = async () => {
-    // Check default legacy database location
-    try {
-      const legacyPath = await invoke<string | null>('check_default_legacy_database');
-      if (legacyPath) {
-        console.log('[OnboardingContext] Found legacy database, importing');
-        await invoke('import_and_initialize_database', { legacyDbPath: legacyPath });
-        setDatabaseExists(true);
-        return;
-      }
-    } catch (e) {
-      console.log('[OnboardingContext] Legacy check failed, continuing:', e);
-    }
-
-    // No legacy database found - initialize fresh
-    console.log('[OnboardingContext] No legacy database found, initializing fresh');
-    await invoke('initialize_fresh_database');
-    setDatabaseExists(true);
-  };
 
   const isCompletingRef = useRef(false);
 
@@ -307,17 +262,6 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
       unlisten.then(fn => fn());
     };
   }, [selectedSummaryModel]);
-
-  const checkDatabaseStatus = async () => {
-    try {
-      const isFirstLaunch = await invoke<boolean>('check_first_launch');
-      setDatabaseExists(!isFirstLaunch);
-      console.log('[OnboardingContext] Database exists:', !isFirstLaunch);
-    } catch (error) {
-      console.error('[OnboardingContext] Failed to check database status:', error);
-      setDatabaseExists(false);
-    }
-  };
 
   const loadOnboardingStatus = async () => {
     try {
@@ -600,7 +544,6 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         summaryModelProgressInfo,
         selectedSummaryModel,
         recommendedSummaryModel,
-        databaseExists,
         isBackgroundDownloading,
         permissions,
         permissionsSkipped,
@@ -610,7 +553,6 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         setParakeetDownloaded,
         setSummaryModelDownloaded,
         setSelectedSummaryModel,
-        setDatabaseExists,
         setPermissionStatus,
         setPermissionsSkipped,
         completeOnboarding,
