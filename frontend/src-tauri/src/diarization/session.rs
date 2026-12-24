@@ -22,6 +22,10 @@ const MIN_SAMPLES_FOR_NEW_SPEAKER: usize = 40_000;
 /// with silence to 2.7 s embeds mostly as silence: in a two-person call such
 /// lines became two extra speakers, 0.52 and 0.06 from the voice they were.
 const MIN_SPEECH_FOR_NEW_SPEAKER: usize = 16_000;
+/// Share of a line that must be speech, for the same reason: 1.6 s of speech
+/// in a 5.7 s line still scored 0.56 against its own voice, and six such
+/// lines made that person a second speaker.
+const MIN_SPEECH_SHARE_FOR_NEW_SPEAKER: f32 = 0.4;
 
 /// Voice-change search inside one segment: 1.5 s windows every 0.75 s. A
 /// window this short still separates two voices, though not well enough to
@@ -157,8 +161,7 @@ impl DiarizationSession {
         }
         match self.extractor.compute(samples_16k) {
             Ok(embedding)
-                if samples_16k.len() < MIN_SAMPLES_FOR_NEW_SPEAKER
-                    || speech_samples(samples_16k) < MIN_SPEECH_FOR_NEW_SPEAKER =>
+                if samples_16k.len() < MIN_SAMPLES_FOR_NEW_SPEAKER || mostly_silence(samples_16k) =>
             {
                 self.clusterer.match_existing(&embedding)
             }
@@ -284,6 +287,11 @@ fn speech_samples(samples: &[f32]) -> usize {
         samples.windows(400).step_by(HOP).map(|frame| frame.iter().map(|x| x * x).sum::<f32>() / 400.0).collect();
     let floor = (energies.iter().copied().fold(0.0, f32::max) * 1e-3).max(1e-6);
     energies.iter().filter(|e| **e > floor).count() * HOP
+}
+
+fn mostly_silence(samples: &[f32]) -> bool {
+    let speech = speech_samples(samples);
+    speech < MIN_SPEECH_FOR_NEW_SPEAKER || (speech as f32) < samples.len() as f32 * MIN_SPEECH_SHARE_FOR_NEW_SPEAKER
 }
 
 /// 20 ms at 16 kHz: short enough to land between two words.
@@ -594,6 +602,19 @@ mod tests {
         let voices = session.voiceprints();
         assert_eq!(voices.iter().map(|v| (v.segments, v.lines)).collect::<Vec<_>>(), [(1, 2), (1, 1)]);
         assert_eq!(voices[0].embedding, [1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_long_line_needs_more_than_a_second_of_speech_to_start_a_voice() {
+        // 6 s long: 1.6 s of speech is a quarter of it, 3 s is half.
+        let line = |speech: usize| {
+            let mut samples = vec![0.0; 96_000];
+            samples[..speech].fill(0.5);
+            samples
+        };
+        assert!(mostly_silence(&line(25_600)));
+        assert!(!mostly_silence(&line(48_000)));
+        assert!(!mostly_silence(&line(25_600)[..48_000]));
     }
 
     #[test]
