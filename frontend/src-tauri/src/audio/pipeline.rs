@@ -751,7 +751,7 @@ const MAX_UNCONFIRMED_REPLY_MS: f64 = 2_000.0;
 
 /// Share of a stretch that must be loud when the system VAD found no speech.
 /// Replies measured 0.4 and up; typing is a few clicks spread out.
-const MIN_REPLY_LOUD_SHARE: f64 = 0.33;
+const MIN_REPLY_LOUD_SHARE: f64 = 0.25;
 
 /// Quiet after which the next sound is a reply of its own.
 const REPLY_GAP_MS: f64 = 1_000.0;
