@@ -990,8 +990,9 @@ mod lost_folder_tests {
         let part = old.join(".checkpoints/audio_chunk_001.mp4");
         let whole = std::fs::read(&part).unwrap();
         std::fs::write(&part, &whole[..20]).unwrap();
-        assert!(add_missing_parts(&folder).await.is_err());
-        assert!(std::fs::read(&audio).unwrap() == before && part.exists());
+        add_missing_parts(&folder).await.unwrap();
+        assert_eq!(seconds_with_sound(&audio), [vec![true; 30], vec![false; 31], vec![true; 45]].concat());
+        assert!(part.exists());
 
         std::fs::write(&part, &whole).unwrap();
         add_missing_parts(&folder).await.unwrap();
@@ -1001,6 +1002,48 @@ mod lost_folder_tests {
         let at = |second: usize| loudest(&samples[second * 48000..(second + 1) * 48000]);
         assert!(at(28) > 0.4 && at(32) < 0.3 && at(59) < 0.3 && at(63) > 0.4, "each part at its own time");
         assert_eq!(missing_audio_folder(&folder).unwrap(), None);
+        assert!(!folder.join(".checkpoints").exists() && !old.exists());
+    }
+
+    #[tokio::test]
+    async fn parts_that_can_be_read_are_added_when_another_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (saver, _) = record(dir.path(), &["30", "31", "30", "-", "30", "5", "10", "stop"]).await;
+        finish(&saver).await;
+        let folder = saver.get_meeting_folder().unwrap();
+        let audio = folder.join("audio.mp4");
+        let length = decode(&audio).len();
+        let old = missing_audio_folder(&folder).unwrap().unwrap();
+
+        std::fs::rename(dir.path().join("gone"), dir.path().join("drive")).unwrap();
+
+        // The container is whole, but the sound in it is lost.
+        let part = |i: usize| old.join(format!(".checkpoints/audio_chunk_{i:03}.mp4"));
+        let whole = std::fs::read(part(1)).unwrap();
+        let mut damaged = whole.clone();
+        let sound = whole.windows(4).position(|name| name == b"mdat").unwrap() + 4;
+        damaged[sound + 20_000..sound + 40_000].fill(0);
+        std::fs::write(part(1), &damaged).unwrap();
+        let deleted = std::fs::read(part(2)).unwrap();
+        std::fs::remove_file(part(2)).unwrap();
+        // Something that is there but cannot be read now is not called damaged.
+        std::fs::create_dir(part(2)).unwrap();
+        add_missing_parts(&folder).await.unwrap();
+        assert!(add_missing_parts(&folder).await.unwrap_err().to_string().contains("Check that the drive"));
+        std::fs::remove_dir(part(2)).unwrap();
+        let sound = [vec![true; 30], vec![false; 61], vec![true; 45]].concat();
+        assert_eq!(seconds_with_sound(&audio), sound);
+        assert_eq!(decode(&audio).len(), length);
+        assert!(std::fs::read(part(1)).unwrap() == damaged && part(0).exists(), "the originals stay");
+
+        let before = std::fs::read(&audio).unwrap();
+        assert!(add_missing_parts(&folder).await.unwrap_err().to_string().contains("damaged or deleted"));
+        assert!(std::fs::read(&audio).unwrap() == before);
+
+        std::fs::write(part(1), &whole).unwrap();
+        std::fs::write(part(2), &deleted).unwrap();
+        add_missing_parts(&folder).await.unwrap();
+        assert_eq!(seconds_with_sound(&audio), vec![true; 136]);
         assert!(!folder.join(".checkpoints").exists() && !old.exists());
     }
 

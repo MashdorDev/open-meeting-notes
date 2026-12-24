@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -17,13 +17,15 @@ export function MissingAudio({ meetingFolder, onAdded }: MissingAudioProps) {
   const [missingIn, setMissingIn] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
 
+  const check = useCallback(() => invoke<string | null>('get_missing_audio_folder', { meetingFolder }), [meetingFolder]);
+
   useEffect(() => {
     let current = true;
-    invoke<string | null>('get_missing_audio_folder', { meetingFolder })
+    check()
       .then(folder => { if (current) setMissingIn(folder); })
       .catch(error => console.error('Failed to check for missing audio:', error));
     return () => { current = false; };
-  }, [meetingFolder]);
+  }, [check]);
 
   if (!missingIn) return null;
 
@@ -32,8 +34,15 @@ export function MissingAudio({ meetingFolder, onAdded }: MissingAudioProps) {
     try {
       await invoke('add_missing_audio', { meetingFolder });
       toast.dismiss(`recording-audio-missing-${missingIn}`);
-      setMissingIn(null);
       onAdded();
+      const left = await check();
+      setMissingIn(left);
+      if (left) {
+        toast.warning('Only part of the missing audio could be added', {
+          description: `The rest in ${left} could not be read.`,
+        });
+        return;
+      }
       // The stop pass skips a recording with missing audio.
       toast.success('The missing audio was added', transcriptModelConfig.provider === 'parakeet' ? {
         description: 'The transcript still has the text written live. Choose Improve to transcribe the complete recording again.',
