@@ -9,8 +9,8 @@ use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolat
 use super::devices::AudioDevice;
 use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
 use super::audio_processing::{audio_to_mono, LoudnessNormalizer, NoiseSuppressionProcessor, HighPassFilter};
-use super::vad::{ContinuousVadProcessor, SpeechSegment};
-use super::speaker_source::{Attribution, SpeakerEnergyTimeline};
+use super::vad::{ContinuousVadProcessor, SpeechSegment, POST_SPEECH_PAD_MS, PRE_SPEECH_PAD_MS};
+use super::speaker_source::{Attribution, SourceEvidence, SpeakerEnergyTimeline};
 
 /// How long a silence must last before the VAD closes a speech segment, and
 /// therefore how long the audio clips handed to the ASR engine are.
@@ -736,6 +736,104 @@ impl AudioCapture {
     }
 }
 
+/// Frame level (-40 dBFS) above which the system channel carries sound. The
+/// engine answers silence with a "Yeah" or "No", so silence is never sent.
+const REPLY_FRAME_RMS: f32 = 0.01;
+const REPLY_FRAME_SAMPLES: usize = 480; // 30 ms at 16 kHz
+
+/// Sound in a stretch needed to send it. A "yeah" measured 210 to 540 ms;
+/// below this the engine returned made-up words.
+const MIN_REPLY_MS: f64 = 200.0;
+
+/// Longer sound than this with no speech found by the system VAD is music or
+/// noise. Shorter, it can be a reply the VAD misses (it needs 250 ms).
+const MAX_UNCONFIRMED_REPLY_MS: f64 = 2_000.0;
+
+/// Share of a stretch that must be loud when the system VAD found no speech.
+/// Replies measured 0.4 and up; typing is a few clicks spread out.
+const MIN_REPLY_LOUD_SHARE: f64 = 0.25;
+
+/// Quiet after which the next sound is a reply of its own.
+const REPLY_GAP_MS: f64 = 1_000.0;
+
+/// The shortest speech the system VAD reports, padding included.
+const MIN_VAD_SPEECH_MS: f64 = PRE_SPEECH_PAD_MS + POST_SPEECH_PAD_MS + 250.0;
+
+/// One clip for transcription: who spoke, when it starts, 16 kHz audio.
+type SpeechPart = (DeviceType, f64, Vec<f32>);
+
+/// The stretches of sound in 16 kHz system audio that can be a short reply,
+/// as padded sample ranges.
+fn reply_ranges(system: &[f32], has_vad_speech: bool) -> Vec<std::ops::Range<usize>> {
+    let ms = |frames: usize| (frames * REPLY_FRAME_SAMPLES) as f64 / 16.0;
+    // First and last loud frame, and how many are loud.
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for (i, frame) in system.chunks(REPLY_FRAME_SAMPLES).enumerate() {
+        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+        if rms < REPLY_FRAME_RMS {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, last, loud)) if ms(i - *last) < REPLY_GAP_MS => {
+                *last = i;
+                *loud += 1;
+            }
+            _ => runs.push((i, i, 1)),
+        }
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> = runs
+        .into_iter()
+        .filter(|&(first, last, loud)| {
+            let span_ms = ms(last + 1 - first);
+            ms(loud) >= MIN_REPLY_MS
+                && (has_vad_speech
+                    || (span_ms <= MAX_UNCONFIRMED_REPLY_MS && ms(loud) >= span_ms * MIN_REPLY_LOUD_SHARE))
+        })
+        .map(|(first, last, _)| {
+            let start = (first * REPLY_FRAME_SAMPLES).saturating_sub(PRE_SPEECH_PAD_MS as usize * 16);
+            let end = (last + 1) * REPLY_FRAME_SAMPLES + POST_SPEECH_PAD_MS as usize * 16;
+            start..end.min(system.len())
+        })
+        .collect();
+    // Speech the VAD heard below the level used here: a quiet talker.
+    if has_vad_speech && ranges.is_empty() {
+        ranges.push(0..system.len());
+    }
+    ranges
+}
+
+/// The clips for a segment that is the local user's: the mic alone, and each
+/// short reply from the other side on its own. In the mix, a "yeah" inside
+/// the user's sentence made the engine return only the "yeah", or nothing.
+fn mic_segment_parts(
+    timeline: &SpeakerEnergyTimeline,
+    segment: SpeechSegment,
+    evidence: &SourceEvidence,
+    sample_rate: u32,
+) -> Vec<SpeechPart> {
+    let (start_ms, end_ms) = (segment.start_timestamp_ms, segment.end_timestamp_ms);
+    let channel = |source: DeviceType| {
+        timeline
+            .channel_audio(&source, start_ms, end_ms, sample_rate)
+            .filter(|audio| !audio.is_empty())
+            .map(|audio| ContinuousVadProcessor::resample_rate_to_16k(&audio, sample_rate))
+    };
+    // With no system audio the mix is the mic.
+    let channels = if evidence.sys_rms > 0.0 {
+        channel(DeviceType::Microphone).zip(channel(DeviceType::System))
+    } else {
+        None
+    };
+    let Some((mic, system)) = channels else {
+        return vec![(DeviceType::Microphone, start_ms, segment.samples)];
+    };
+    let has_vad_speech = evidence.sys_speech_share * (end_ms - start_ms) >= MIN_VAD_SPEECH_MS;
+    let replies = reply_ranges(&system, has_vad_speech)
+        .into_iter()
+        .map(|range| (DeviceType::System, start_ms + range.start as f64 / 16.0, system[range].to_vec()));
+    std::iter::once((DeviceType::Microphone, start_ms, mic)).chain(replies).collect()
+}
+
 /// VAD-driven audio processing pipeline
 /// Uses Voice Activity Detection to segment speech in real-time and send only speech to Whisper
 pub struct AudioPipeline {
@@ -953,8 +1051,9 @@ impl AudioPipeline {
 
     /// Labels a VAD segment Me or Others and sends it to transcription.
     /// `device_type` carries the label (Me = Microphone, Others = System).
-    /// Usually the mixed audio is sent once; when both sides talk at once each
-    /// channel is sent on its own, since the mix would keep only one voice.
+    /// The other side's segments are sent as the mix, the user's as the mic
+    /// alone; when both sides talk at once each channel is sent on its own,
+    /// since the mix would keep only one voice.
     fn send_segment(&mut self, segment: SpeechSegment) {
         let (start_ms, end_ms) = (segment.start_timestamp_ms, segment.end_timestamp_ms);
         let mic_speech_since = self.mic_vad.active_speech_start_ms();
@@ -977,7 +1076,10 @@ impl AudioPipeline {
             evidence.sys_rms_in_speech
         );
 
-        let parts: Vec<(DeviceType, f64, Vec<f32>)> = match attribution {
+        let parts: Vec<SpeechPart> = match attribution {
+            Attribution::Single(DeviceType::Microphone) => {
+                mic_segment_parts(&self.speaker_timeline, segment, &evidence, self.sample_rate)
+            }
             Attribution::Single(source) => vec![(source, start_ms, segment.samples)],
             Attribution::Split => {
                 let mic_runs = self.speaker_timeline.mic_speech_runs(start_ms, end_ms, mic_speech_since);
@@ -1512,5 +1614,98 @@ mod tests {
         // The speaker timeline only keeps the last RETAIN_MS of audio; a longer
         // segment would be labelled from part of its span.
         assert!((LIVE_MAX_SEGMENT_MS as f64) < crate::audio::speaker_source::RETAIN_MS);
+    }
+}
+
+#[cfg(test)]
+mod mic_segment_tests {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    const MIC_LEVEL: f32 = 0.1;
+
+    fn level(ms: usize, value: f32) -> Vec<f32> {
+        vec![value; ms * RATE as usize / 1000]
+    }
+
+    /// Parts for a 6 s segment with the mic at a steady level and `system`
+    /// as (ms, level) stretches; the mix is marked with -1.
+    fn parts(system: &[(usize, f32)], sys_speech_share: f64) -> Vec<SpeechPart> {
+        let sys: Vec<f32> = system.iter().flat_map(|&(ms, value)| level(ms, value)).collect();
+        assert_eq!(sys.len(), level(6_000, 0.0).len());
+        let mut timeline = SpeakerEnergyTimeline::default();
+        for window in sys.chunks(28_800) {
+            timeline.push_window(&vec![MIC_LEVEL; window.len()], window, RATE);
+        }
+        let evidence = SourceEvidence { sys_speech_share, ..timeline.source_for(0.0, 6_000.0, None, None).1 };
+        mic_segment_parts(&timeline, segment(0.0, 6_000.0), &evidence, RATE)
+    }
+
+    fn segment(start_ms: f64, end_ms: f64) -> SpeechSegment {
+        SpeechSegment {
+            samples: vec![-1.0; ((end_ms - start_ms) * 16.0) as usize],
+            start_timestamp_ms: start_ms,
+            end_timestamp_ms: end_ms,
+            confidence: 1.0,
+        }
+    }
+
+    /// (source, start ms, length ms) of each part.
+    fn shape(parts: &[SpeechPart]) -> Vec<(DeviceType, i64, usize)> {
+        parts.iter().map(|(source, start, audio)| (source.clone(), *start as i64, audio.len() / 16)).collect()
+    }
+
+    fn is_mic_alone(part: &SpeechPart) -> bool {
+        part.0 == DeviceType::Microphone && part.2.iter().all(|s| (s - MIC_LEVEL).abs() < 1e-4)
+    }
+
+    #[test]
+    fn a_short_reply_leaves_the_mic_alone_and_gets_its_own_part() {
+        let parts = parts(&[(3_000, 0.0), (300, 0.2), (2_700, 0.0)], 0.0);
+        assert!(is_mic_alone(&parts[0]));
+        assert_eq!(shape(&parts), [(DeviceType::Microphone, 0, 6_000), (DeviceType::System, 2_700, 1_000)]);
+    }
+
+    #[test]
+    fn replies_far_apart_are_sent_separately() {
+        let parts = parts(&[(600, 0.0), (300, 0.2), (3_600, 0.0), (300, 0.2), (1_200, 0.0)], 0.0);
+        assert_eq!(shape(&parts)[1..], [(DeviceType::System, 300, 1_000), (DeviceType::System, 4_200, 1_000)]);
+    }
+
+    #[test]
+    fn clicks_and_noise_are_not_replies() {
+        assert_eq!(parts(&[(3_000, 0.0), (120, 0.2), (2_880, 0.0)], 0.0).len(), 1);
+        assert_eq!(parts(&[(6_000, 0.005)], 0.0).len(), 1);
+        let typing: Vec<(usize, f32)> = (0..8).flat_map(|_| [(30, 0.2), (210, 0.0)]).chain([(4_080, 0.0)]).collect();
+        assert_eq!(parts(&typing, 0.0).len(), 1);
+    }
+
+    #[test]
+    fn quiet_speech_the_vad_heard_is_sent() {
+        assert_eq!(shape(&parts(&[(6_000, 0.005)], 0.18))[1..], [(DeviceType::System, 0, 6_000)]);
+    }
+
+    #[test]
+    fn long_system_audio_is_sent_only_with_speech_in_it() {
+        let music = [(6_000, 0.05)];
+        let without = parts(&music, 0.0);
+        assert!(without.len() == 1 && is_mic_alone(&without[0]));
+        assert_eq!(shape(&parts(&music, 0.18))[1..], [(DeviceType::System, 0, 6_000)]);
+    }
+
+    #[test]
+    fn the_mix_is_sent_when_there_is_no_system_audio_or_the_mic_is_gone() {
+        let silent = parts(&[(6_000, 0.0)], 0.0);
+        assert!(silent.len() == 1 && silent[0].2[0] == -1.0);
+
+        // 70 s later the start of the segment is no longer kept.
+        let mut timeline = SpeakerEnergyTimeline::default();
+        for _ in 0..117 {
+            timeline.push_window(&level(600, MIC_LEVEL), &level(600, 0.2), RATE);
+        }
+        let (_, evidence) = timeline.source_for(0.0, 12_000.0, None, None);
+        assert!(evidence.sys_rms > 0.0);
+        let dropped = mic_segment_parts(&timeline, segment(0.0, 12_000.0), &evidence, RATE);
+        assert!(dropped.len() == 1 && dropped[0].2[0] == -1.0);
     }
 }

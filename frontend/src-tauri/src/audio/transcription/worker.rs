@@ -207,6 +207,37 @@ fn split_at_samples(chunk: AudioChunk, cuts: &[usize]) -> Vec<AudioChunk> {
         .collect()
 }
 
+/// Silence put around a clip for a second try (250 ms). Parakeet returned
+/// nothing for some mic clips with a full sentence in them, and the sentence
+/// once the clip had this around it.
+const RETRY_PAD_SAMPLES: usize = 4_000;
+
+/// Clips shorter than this (1.25 s) are not tried again: on short noise the
+/// second try can invent a word.
+const MIN_RETRY_SAMPLES: usize = 20_000;
+
+/// The clip to try when Parakeet finds nothing in `samples` (16 kHz). Only for
+/// the mic, whose segments the mic VAD confirmed as speech: a system segment
+/// with no text is mostly a chime.
+fn retry_clip(device: &RecordingDeviceType, samples: &[f32]) -> Option<Vec<f32>> {
+    if *device != RecordingDeviceType::Microphone || samples.len() < MIN_RETRY_SAMPLES {
+        return None;
+    }
+    let mut padded = vec![0.0; samples.len() + 2 * RETRY_PAD_SAMPLES];
+    padded[RETRY_PAD_SAMPLES..RETRY_PAD_SAMPLES + samples.len()].copy_from_slice(samples);
+    Some(padded)
+}
+
+/// Word times of a retried clip, back on the time of the clip without padding.
+fn unpad_words(words: Vec<super::words::TranscriptWord>, clip_seconds: f64) -> Vec<super::words::TranscriptWord> {
+    let mut words = super::words::shift_words(words, -(RETRY_PAD_SAMPLES as f64) / 16_000.0);
+    for word in &mut words {
+        word.start = word.start.clamp(0.0, clip_seconds);
+        word.end = word.end.clamp(0.0, clip_seconds);
+    }
+    words
+}
+
 // NOTE: get_transcript_history and get_recording_meeting_name functions
 // have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
 
@@ -420,6 +451,10 @@ pub fn start_transcription_task<R: Runtime>(
                                     }
                                 } else {
                                     stats.empty += 1;
+                                    info!(
+                                        "No text for the {:?} segment at {:.2}s ({:.2}s long)",
+                                        chunk_device_type, chunk_timestamp, chunk_duration
+                                    );
                                 }
                             }
                             Err(TranscriptionError::AudioTooShort { .. }) => {
@@ -606,7 +641,18 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
             }
         }
         TranscriptionEngine::Parakeet(parakeet_engine) => {
-            match parakeet_engine.transcribe_audio_with_words(speech_samples).await {
+            let clip_seconds = speech_samples.len() as f64 / 16_000.0;
+            let retry = retry_clip(&chunk.device_type, &speech_samples);
+            let mut result = parakeet_engine.transcribe_audio_with_words(speech_samples).await;
+            if let (Ok((text, _)), Some(padded)) = (&result, retry) {
+                if !should_emit_transcript(text) {
+                    result = parakeet_engine
+                        .transcribe_audio_with_words(padded)
+                        .await
+                        .map(|(text, words)| (text, unpad_words(words, clip_seconds)));
+                }
+            }
+            match result {
                 Ok((text, words)) => Ok((text.trim().to_string(), None, false, words)),
                 Err(error) => {
                     let transcription_error = TranscriptionError::EngineFailed(error.to_string());
@@ -720,6 +766,24 @@ fn format_recording_time(seconds: f64) -> String {
             assert_eq!(stats.unsupported_language_failures, 0);
             assert_eq!(stats.speech_detected_emit_failures, 0);
             assert_eq!(stats.transcript_update_emit_failures, 0);
+        }
+
+        #[test]
+        fn only_mic_clips_long_enough_are_tried_again() {
+            let clip = vec![0.5; MIN_RETRY_SAMPLES];
+            let padded = retry_clip(&RecordingDeviceType::Microphone, &clip).unwrap();
+            assert_eq!(padded.len(), clip.len() + 2 * RETRY_PAD_SAMPLES);
+            assert_eq!(padded[RETRY_PAD_SAMPLES..][..clip.len()], clip[..]);
+            assert!(padded[..RETRY_PAD_SAMPLES].iter().chain(&padded[RETRY_PAD_SAMPLES + clip.len()..]).all(|&s| s == 0.0));
+            assert!(retry_clip(&RecordingDeviceType::Microphone, &clip[1..]).is_none());
+            assert!(retry_clip(&RecordingDeviceType::System, &clip).is_none());
+        }
+
+        #[test]
+        fn words_of_a_retried_clip_stay_inside_it() {
+            let word = |start, end| crate::audio::transcription::words::TranscriptWord { text: "hi".into(), start, end };
+            let words = unpad_words(vec![word(0.1, 0.75), word(0.75, 2.4)], 2.0);
+            assert_eq!(words, [word(0.0, 0.5), word(0.5, 2.0)]);
         }
 
         #[test]
