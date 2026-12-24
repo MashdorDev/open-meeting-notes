@@ -24,7 +24,7 @@ impl DatabaseManager {
         let pool = SqlitePool::connect(tauri_db_path).await?;
         if let Err(e) = Self::prepare_schema(&pool).await {
             // Windows cannot delete the file while the pool holds it open.
-            pool.close().await;
+            close_pool(&pool).await;
             return Err(e);
         }
         Ok(DatabaseManager { pool })
@@ -228,11 +228,27 @@ impl DatabaseManager {
         }
 
         // Close the connection pool gracefully
-        self.pool.close().await;
+        close_pool(&self.pool).await;
         log::info!("Database connection pool closed");
 
         Ok(())
     }
+}
+
+/// In sqlx 0.8.6 `close()` can return while a connection is still on its way
+/// back to the pool. That one then stays open, with its -wal and -shm files,
+/// for as long as the pool exists. Closing again takes it. The tries are
+/// limited because `close()` can also return while a connection is in use.
+async fn close_pool(pool: &SqlitePool) {
+    pool.close().await;
+    for _ in 0..200 {
+        if pool.size() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        pool.close().await;
+    }
+    log::warn!("{} database connections are still open", pool.size());
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -360,6 +376,7 @@ pub(crate) async fn ensure_voice_samples_table(pool: &SqlitePool) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
     fn files_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
@@ -501,6 +518,35 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// sqlx hands a connection back in a task of its own. One that is still on
+    /// its way back when the pool closes must be closed too.
+    #[tokio::test]
+    async fn cleanup_closes_a_connection_on_its_way_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("meeting_minutes.sqlite");
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new()
+            .after_release(|_, _| {
+                Box::pin(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    Ok(true)
+                })
+            })
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE plants (id TEXT)").execute(&pool).await.unwrap();
+        tokio::task::yield_now().await;
+
+        let db = DatabaseManager { pool };
+        db.cleanup().await.unwrap();
+        assert_eq!(db.pool().size(), 0);
+        assert_eq!(files_in(dir.path()), ["meeting_minutes.sqlite"]);
     }
 
     #[tokio::test]
