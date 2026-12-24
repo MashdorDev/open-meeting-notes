@@ -442,6 +442,10 @@ impl SummaryService {
             api_key
         };
 
+        // Get app data directory for BuiltInAI provider
+        let app_data_dir = _app.path().app_data_dir().ok();
+        let mut cpu_merge_limit = None;
+
         // Dynamically fetch context size based on provider and model
         let token_threshold = if provider == LLMProvider::Ollama {
             match METADATA_CACHE.get_or_fetch(&model_name, ollama_endpoint.as_deref()).await {
@@ -470,11 +474,28 @@ impl SummaryService {
 
             match model {
                 Ok(model_def) => {
-                    // Reserve 300 tokens for prompt overhead
-                    let optimal = model_def.context_size.saturating_sub(300) as usize;
+                    let has_gpu = match &app_data_dir {
+                        Some(dir) => {
+                            crate::summary::summary_engine::helper_has_gpu(
+                                dir,
+                                &model_name,
+                                Some(&cancellation_token),
+                            )
+                            .await
+                            .unwrap_or_else(|e| {
+                                warn!("Could not ask the helper for its device: {}", e);
+                                true
+                            })
+                        }
+                        None => true,
+                    };
+                    if !has_gpu {
+                        cpu_merge_limit = Some(models::CPU_MERGE_LIMIT_TOKENS);
+                    }
+                    let optimal = models::chunk_tokens(model_def.context_size, has_gpu);
                     info!(
-                        "✓ Using BuiltInAI context size: {} tokens (chunk size: {})",
-                        model_def.context_size, optimal
+                        "✓ Using BuiltInAI context size: {} tokens (chunk size: {}, GPU: {})",
+                        model_def.context_size, optimal, has_gpu
                     );
                     optimal
                 }
@@ -487,9 +508,6 @@ impl SummaryService {
             // Cloud providers (OpenAI, Claude, Groq, CustomOpenAI) handle large contexts automatically
             100000  // Effectively unlimited for single-pass processing
         };
-
-        // Get app data directory for BuiltInAI provider
-        let app_data_dir = _app.path().app_data_dir().ok();
 
         if let Some(code) = &summary_language {
             info!("📝 Summary language preference: {}", code);
@@ -567,6 +585,7 @@ impl SummaryService {
             &template_id,
             &template,
             token_threshold,
+            cpu_merge_limit,
             ollama_endpoint.as_deref(),
             custom_openai_endpoint.as_deref(),
             custom_openai_max_tokens,
