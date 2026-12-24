@@ -41,6 +41,12 @@ struct EarlierPart {
     /// Its folder answers, but the part is gone from it or does not play.
     #[serde(default)]
     unreadable: bool,
+    /// The user closed the notice about it.
+    #[serde(default)]
+    dismissed: bool,
+    /// Closed while its folder was not there: the notice returns with the folder.
+    #[serde(default)]
+    until_connected: bool,
 }
 
 /// Runs a file operation off the async threads and stops waiting for it after `limit`.
@@ -168,7 +174,7 @@ impl IncrementalAudioSaver {
     pub(super) fn move_to(&mut self, meeting_folder: PathBuf) -> Result<()> {
         let checkpoints_dir = meeting_folder.join(".checkpoints");
         let parts: Vec<EarlierPart> = self.part_samples.iter().enumerate()
-            .map(|(i, &samples)| EarlierPart { path: self.checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i)), samples, unreadable: false })
+            .map(|(i, &samples)| EarlierPart { path: self.checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i)), samples, unreadable: false, dismissed: false, until_connected: false })
             .collect();
         write_earlier_parts(&checkpoints_dir, &parts)?;
         self.checkpoints_dir = checkpoints_dir;
@@ -376,7 +382,7 @@ async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Resu
     let mut answering = true;
     let mut last_silence: Option<(usize, PathBuf)> = None;
     let mut missing = Vec::new();
-    for EarlierPart { path, samples, mut unreadable } in parts {
+    for EarlierPart { path, samples, mut unreadable, dismissed, until_connected } in parts {
         let target = checkpoints_dir.join(path.file_name().unwrap_or_default());
         let left = budget.saturating_sub(started.elapsed());
         if answering && !left.is_zero() {
@@ -409,7 +415,7 @@ async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Resu
                 }
             }
         }
-        missing.push(EarlierPart { path, samples, unreadable });
+        missing.push(EarlierPart { path, samples, unreadable, dismissed, until_connected });
         // A run before this one may have copied it.
         if !std::fs::read(&target).is_ok_and(|part| check_part(&part, samples).is_ok()) {
             let silence = checkpoints_dir.join("silence.tmp");
@@ -474,11 +480,37 @@ pub(super) fn missing_audio_folder(meeting_folder: &Path) -> Result<Option<PathB
     Ok(missing.first().and_then(|part| part.path.ancestors().nth(2)).map(Path::to_path_buf))
 }
 
+/// Whether the user has yet to add or dismiss a silent part of the audio.
+pub(super) fn missing_audio_is_open(meeting_folder: &Path) -> Result<bool> {
+    Ok(read_earlier_parts(&meeting_folder.join(".checkpoints"))?.iter().any(|part| !part.dismissed))
+}
+
+/// The seconds of the meeting's audio that are silent because a part is missing.
+pub(super) fn silent_times(meeting_folder: &Path) -> Result<Vec<(f64, f64)>> {
+    let checkpoints_dir = meeting_folder.join(".checkpoints");
+    let missing = read_earlier_parts(&checkpoints_dir)?;
+    let (mut times, mut start) = (Vec::new(), 0.0);
+    for i in 0.. {
+        if times.len() == missing.len() {
+            break;
+        }
+        let name = format!("audio_chunk_{:03}.mp4", i);
+        // A part's length counts the AAC encoder's lead-in; the merged audio's does not.
+        let end = start + extract_duration_from_metadata(&checkpoints_dir.join(&name))? - 1024.0 / SAMPLE_RATE as f64;
+        if missing.iter().any(|part| part.path.ends_with(&name)) {
+            times.push((start, end));
+        }
+        start = end;
+    }
+    Ok(times)
+}
+
 /// Makes the audio again with the missing parts that can be read in their
 /// place; the others stay silent and listed. The current audio stays as it is
 /// until the new audio is complete, and the originals until all are added.
-pub(super) async fn add_missing_parts(meeting_folder: &Path) -> Result<()> {
-    let Some(old) = missing_audio_folder(meeting_folder)? else { return Ok(()) };
+/// Returns whether they are.
+pub(super) async fn add_missing_parts(meeting_folder: &Path) -> Result<bool> {
+    let Some(old) = missing_audio_folder(meeting_folder)? else { return Ok(true) };
     let checkpoints_dir = meeting_folder.join(".checkpoints");
     let listed = read_earlier_parts(&checkpoints_dir)?.len();
     let missing = restore_earlier_parts(&checkpoints_dir, Duration::MAX).await?;
@@ -503,7 +535,7 @@ pub(super) async fn add_missing_parts(meeting_folder: &Path) -> Result<()> {
     write_earlier_parts(&checkpoints_dir, &missing)?;
     info!("Added {} missing parts to the recording, {} left", listed - missing.len(), missing.len());
     if !missing.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     if let Err(e) = cleanup_checkpoints(meeting_folder.to_string_lossy().into_owned()).await {
         warn!("Failed to clean up checkpoints: {}", e);
@@ -511,7 +543,7 @@ pub(super) async fn add_missing_parts(meeting_folder: &Path) -> Result<()> {
     if checked {
         clean_up_moved_folder(old).await;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn clean_up_moved_folder(folder: PathBuf) {
@@ -520,15 +552,70 @@ async fn clean_up_moved_folder(folder: PathBuf) {
     }
 }
 
-/// Where the parts missing from a saved meeting's audio are, or None.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum MissingState {
+    /// The folder is there, so adding is worth a try.
+    Available,
+    /// The folder is not there, most likely a drive that is not connected.
+    Unreachable,
+    /// Every part left is damaged or deleted.
+    Unreadable,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MissingAudio {
+    folder: PathBuf,
+    seconds: usize,
+    pub(super) state: MissingState,
+}
+
+/// What the notice about a saved meeting's missing audio says, or None when it
+/// is not shown.
+pub(super) async fn missing_audio(meeting_folder: &Path) -> Result<Option<MissingAudio>> {
+    let Some(folder) = missing_audio_folder(meeting_folder)? else { return Ok(None) };
+    let parts = read_earlier_parts(&meeting_folder.join(".checkpoints"))?;
+    let originals = folder.join(".checkpoints");
+    let state = if parts.iter().all(|part| part.unreadable) {
+        MissingState::Unreadable
+    } else if timed(Duration::from_secs(5), move || Ok(originals.is_dir())).await.unwrap_or(false) {
+        MissingState::Available
+    } else {
+        MissingState::Unreachable
+    };
+    let back = state != MissingState::Unreachable && parts.iter().any(|part| part.until_connected);
+    if parts.iter().all(|part| part.dismissed) && !back {
+        return Ok(None);
+    }
+    let seconds = parts.iter().map(|part| part.samples).sum::<usize>() / SAMPLE_RATE as usize;
+    Ok(Some(MissingAudio { folder, seconds, state }))
+}
+
+/// Closes the notice, for good or until the folder is connected again. The
+/// list, the parts and the originals all stay.
+pub(super) fn dismiss_missing_parts(meeting_folder: &Path, until_connected: bool) -> Result<()> {
+    let checkpoints_dir = meeting_folder.join(".checkpoints");
+    let mut parts = read_earlier_parts(&checkpoints_dir)?;
+    for part in &mut parts {
+        (part.dismissed, part.until_connected) = (true, until_connected);
+    }
+    write_earlier_parts(&checkpoints_dir, &parts)
+}
+
 #[tauri::command]
-pub async fn get_missing_audio_folder(meeting_folder: String) -> Result<Option<PathBuf>, String> {
-    missing_audio_folder(Path::new(&meeting_folder)).map_err(|e| format!("Failed to check for missing audio: {}", e))
+pub async fn get_missing_audio(meeting_folder: String) -> Result<Option<MissingAudio>, String> {
+    missing_audio(Path::new(&meeting_folder)).await.map_err(|e| format!("Failed to check for missing audio: {}", e))
+}
+
+#[tauri::command]
+pub async fn dismiss_missing_audio(meeting_folder: String, until_connected: bool) -> Result<(), String> {
+    let _guard = super::retranscription::RetranscriptionGuard::acquire_for_restore()?;
+    dismiss_missing_parts(Path::new(&meeting_folder), until_connected).map_err(|e| e.to_string())
 }
 
 /// Adds the parts that were missing when the meeting was saved.
 #[tauri::command]
-pub async fn add_missing_audio(meeting_folder: String) -> Result<(), String> {
+pub async fn add_missing_audio(meeting_folder: String) -> Result<bool, String> {
     // Also keeps a second click out while the first one works.
     let _guard = super::retranscription::RetranscriptionGuard::acquire_for_restore()?;
     add_missing_parts(Path::new(&meeting_folder)).await.map_err(|e| {
@@ -843,6 +930,26 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use super::super::recording_state::DeviceType;
+
+    #[tokio::test]
+    async fn silent_times_fit_the_merged_audio_after_many_parts() {
+        let meeting = tempdir().unwrap();
+        let parts = meeting.path().join(".checkpoints");
+        std::fs::create_dir(&parts).unwrap();
+        let part = |i: usize| parts.join(format!("audio_chunk_{i:03}.mp4"));
+        let tone: Vec<f32> = (0..49_500).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        encode_single_audio(bytemuck::cast_slice(&tone), SAMPLE_RATE, 1, &part(0)).unwrap();
+        (1..60).for_each(|i| { std::fs::copy(part(0), part(i)).unwrap(); });
+        encode_single_audio(&[0; 49_500 * 4], SAMPLE_RATE, 1, &part(60)).unwrap();
+        let lost = EarlierPart { path: part(60), samples: 49_500, unreadable: true, dismissed: true, until_connected: false };
+        write_earlier_parts(&parts, &[lost]).unwrap();
+        let merged = meeting.path().join("audio.mp4");
+        IncrementalAudioSaver::merge_checkpoints(&parts, 61, &merged).await.unwrap();
+        let audio = crate::audio::decoder::decode_audio_file(&merged).unwrap().samples;
+        let sound_ends = audio.iter().rposition(|v| v.abs() > 0.1).unwrap() as f64 / SAMPLE_RATE as f64;
+        let start = silent_times(meeting.path()).unwrap()[0].0;
+        assert!((start - sound_ends).abs() < 0.05, "silent from {start}, sound until {sound_ends}");
+    }
 
     #[tokio::test]
     async fn test_checkpoint_creation() {

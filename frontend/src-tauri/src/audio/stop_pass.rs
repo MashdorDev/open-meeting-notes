@@ -6,7 +6,7 @@
 
 use super::decoder::decode_to_whisper_format;
 use super::retranscription::{
-    find_complete_audio, split_long_segments, RetranscriptionGuard,
+    find_audio_to_transcribe, split_long_segments, RetranscriptionGuard,
     VAD_REDEMPTION_TIME_MS,
 };
 use super::transcription::word_fixes::{apply as apply_word_fixes, bare, WordFix};
@@ -212,7 +212,7 @@ async fn has_both_sources(pool: &SqlitePool, meeting_id: &str) -> Result<bool> {
 }
 
 async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path, fixes: &[WordFix]) -> Result<usize> {
-    let audio_path = find_complete_audio(folder)?;
+    let (audio_path, silent) = find_audio_to_transcribe(folder)?;
     // Resolved before decoding so a missing model fails early.
     let full_precision = full_precision_dir().await?;
     let int8 = match full_precision {
@@ -274,7 +274,7 @@ async fn run(pool: &SqlitePool, meeting_id: &str, folder: &Path, fixes: &[WordFi
     if words.is_empty() {
         return Ok(0);
     }
-    store(pool, meeting_id, words, fixes).await
+    store(pool, meeting_id, words, fixes, &silent).await
 }
 
 /// Stops the pass when a new recording started and needs the CPU for its
@@ -336,9 +336,9 @@ async fn load_model(dir: PathBuf, quantized: bool) -> Result<ParakeetModel> {
 }
 
 /// Writes the new words onto the meeting's lines in one transaction. Lines
-/// that get no words keep their live text; `live_text` and `live_words` keep
+/// that get no words, or are partly in the `silent` times, keep their text; `live_text` and `live_words` keep
 /// the first live version, so running again never loses it.
-async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>, fixes: &[WordFix]) -> Result<usize> {
+async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>, fixes: &[WordFix], silent: &[(f64, f64)]) -> Result<usize> {
     let mut tx = pool.begin().await?;
     let lines: Vec<(String, f64, f64, Option<String>, String)> = sqlx::query_as(
         "SELECT id, audio_start_time, audio_end_time, speaker, COALESCE(live_text, transcript) FROM transcripts
@@ -359,8 +359,8 @@ async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>, 
         .collect();
 
     let mut updated = 0;
-    for ((id, ..), line_words) in lines.iter().zip(assign_words(&spans, words)) {
-        if line_words.is_empty() {
+    for ((id, start, end, ..), line_words) in lines.iter().zip(assign_words(&spans, words)) {
+        if line_words.is_empty() || silent.iter().any(|(from, to)| start < to && from < end) {
             continue;
         }
         let mut text = line_words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -391,7 +391,7 @@ async fn store(pool: &SqlitePool, meeting_id: &str, words: Vec<TranscriptWord>, 
 const TOUCH_SECONDS: f64 = 0.001;
 /// The live VAD's pre-speech padding (vad.rs): the most one source's lines
 /// overlap without two voices.
-const VAD_PADDING_SECONDS: f64 = 0.3;
+pub(super) const VAD_PADDING_SECONDS: f64 = 0.3;
 
 /// How far from a line boundary a word may sit and still be moved to the
 /// other line by its live text. The stop pass puts the first word of a line
@@ -642,6 +642,21 @@ mod tests {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
 
         let error = run(&pool, "meeting", folder.path(), &[]).await.unwrap_err().to_string();
-        assert!(error.contains("add the missing audio first"), "{error}");
+        assert!(error.contains("add the missing audio or dismiss"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn lines_partly_in_a_dismissed_silence_keep_their_text() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE transcripts (id TEXT, meeting_id TEXT, audio_start_time REAL, audio_end_time REAL, speaker TEXT, transcript TEXT, words TEXT, live_text TEXT, live_words TEXT)")
+            .execute(&pool).await.unwrap();
+        for (id, start, end) in [("before", 0.0, 9.0), ("partly", 9.0, 12.0), ("after", 40.0, 45.0)] {
+            sqlx::query("INSERT INTO transcripts VALUES (?, 'm', ?, ?, 'mic', 'live words', NULL, NULL, NULL)")
+                .bind(id).bind(start).bind(end).execute(&pool).await.unwrap();
+        }
+        let words = vec![word("one", 5.0), word("two", 9.2), word("three", 42.0)];
+        assert_eq!(store(&pool, "m", words, &[], &[(10.0, 40.0)]).await.unwrap(), 2);
+        let texts: Vec<String> = sqlx::query_scalar("SELECT transcript FROM transcripts ORDER BY audio_start_time").fetch_all(&pool).await.unwrap();
+        assert_eq!(texts, ["one", "live words", "three"]);
     }
 }

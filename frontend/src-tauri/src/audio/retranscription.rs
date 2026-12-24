@@ -1,6 +1,8 @@
 // Retranscription module - allows re-processing stored audio with different settings
 
 use crate::audio::decoder::decode_audio_file;
+use super::stop_pass::VAD_PADDING_SECONDS;
+use crate::api::TranscriptSegment;
 use crate::audio::vad::get_speech_chunks_with_progress;
 use super::common::{create_transcript_segments, split_segment_at_silence, write_transcripts_json};
 use super::constants::AUDIO_EXTENSIONS;
@@ -254,13 +256,68 @@ fn carried_speaker_name(
         .map(|(name, covered, pinned_covered)| (name.to_string(), pinned_covered > covered / 2.0))
 }
 
-/// The audio to transcribe again. Refused while parts of it are missing: they
-/// are silent there, and the live lines for that time would lose their words.
-pub(crate) fn find_complete_audio(folder: &Path) -> Result<PathBuf> {
-    if super::incremental_saver::missing_audio_folder(folder)?.is_some() {
-        return Err(anyhow!("part of the recording is silent, add the missing audio first"));
+/// The audio to transcribe again, and the seconds of it that are silent
+/// because a part is missing: live lines there must be kept. Refused until the
+/// user has added the missing parts or dismissed the notice about them.
+pub(crate) fn find_audio_to_transcribe(folder: &Path) -> Result<(PathBuf, Vec<(f64, f64)>)> {
+    if super::incremental_saver::missing_audio_is_open(folder)? {
+        return Err(anyhow!("part of the recording is silent, add the missing audio or dismiss that notice first"));
     }
-    find_audio_file(folder)
+    Ok((find_audio_file(folder)?, super::incremental_saver::silent_times(folder)?))
+}
+
+/// The lines Enhance keeps because the audio is silent there, and the times
+/// they cover. Lines that overlap a kept line are kept too: that time is not
+/// transcribed again, or its words would be there twice.
+fn lines_in_silence(lines: Vec<TranscriptSegment>, silent: &[(f64, f64)]) -> (Vec<TranscriptSegment>, Vec<(f64, f64)>) {
+    if silent.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let span = |line: &TranscriptSegment| line.audio_start_time.zip(line.audio_end_time);
+    let shared = |(start, end): (f64, f64), times: &[(f64, f64)]| {
+        times.iter().map(|&(from, to)| end.min(to) - start.max(from)).fold(0.0, f64::max)
+    };
+    let mut times = silent.to_vec();
+    let (mut kept, mut rest): (Vec<_>, Vec<_>) =
+        lines.into_iter().partition(|line| span(line).map_or(true, |s| shared(s, silent) > 0.0));
+    times.extend(kept.iter().filter_map(span));
+    loop {
+        // Lines that follow each other share up to the VAD padding.
+        let (more, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|line| {
+            span(line).is_some_and(|s| shared(s, &times) > VAD_PADDING_SECONDS.min((s.1 - s.0) / 2.0))
+        });
+        if more.is_empty() {
+            return (kept, times);
+        }
+        times.extend(more.iter().filter_map(span));
+        kept.extend(more);
+        rest = others;
+    }
+}
+
+async fn read_lines(pool: &sqlx::SqlitePool, meeting_id: &str) -> Result<Vec<TranscriptSegment>> {
+    let rows: Vec<(String, String, String, Option<f64>, Option<f64>, Option<f64>)> = sqlx::query_as(
+        "SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration FROM transcripts WHERE meeting_id = ?",
+    )
+    .bind(meeting_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, text, timestamp, audio_start_time, audio_end_time, duration)| TranscriptSegment {
+            id, text, timestamp, audio_start_time, audio_end_time, duration,
+            speaker: None, speaker_label: None, words: Vec::new(),
+        })
+        .collect())
+}
+
+async fn delete_lines_except(conn: &mut sqlx::SqliteConnection, meeting_id: &str, kept: &[TranscriptSegment]) -> Result<()> {
+    let ids: Vec<&str> = kept.iter().map(|line| line.id.as_str()).collect();
+    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ? AND id NOT IN (SELECT value FROM json_each(?))")
+        .bind(meeting_id)
+        .bind(serde_json::to_string(&ids)?)
+        .execute(conn).await?;
+    Ok(())
 }
 
 /// Find audio file in meeting folder
@@ -305,7 +362,7 @@ async fn run_retranscription<R: Runtime>(
     provider: Option<String>,
 ) -> Result<RetranscriptionResult> {
     let folder_path = PathBuf::from(&meeting_folder_path);
-    let audio_path = find_complete_audio(&folder_path)?;
+    let (audio_path, silent) = find_audio_to_transcribe(&folder_path)?;
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
@@ -345,11 +402,21 @@ async fn run_retranscription<R: Runtime>(
     }
 
     // Convert to 16kHz mono format (CPU-intensive, run in blocking task)
-    let audio_samples = tokio::task::spawn_blocking(move || {
+    let mut audio_samples = tokio::task::spawn_blocking(move || {
         decoded.to_whisper_format()
     })
     .await
     .map_err(|e| anyhow!("Resample task panicked: {}", e))?;
+    let lines = match app.try_state::<AppState>() {
+        Some(state) if !silent.is_empty() => read_lines(state.db_manager.pool(), &meeting_id).await?,
+        _ => Vec::new(),
+    };
+    let (kept, kept_times) = lines_in_silence(lines, &silent);
+    for (start, end) in kept_times {
+        let at = |seconds: f64| ((seconds * 16_000.0) as usize).min(audio_samples.len());
+        let range = at(start)..at(end);
+        audio_samples[range].fill(0.0);
+    }
     info!("Converted to 16kHz mono format: {} samples", audio_samples.len());
 
     emit_progress(&app, &meeting_id, "vad", 20, "Detecting speech segments...");
@@ -579,11 +646,7 @@ async fn run_retranscription<R: Runtime>(
     .await
     .map_err(|e| anyhow!("Failed to read existing speaker names: {}", e))?;
 
-    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
-        .bind(&meeting_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
+    delete_lines_except(&mut tx, &meeting_id, &kept).await?;
 
     for segment in &segments {
         let (speaker, speaker_label, carried) = match (segment.audio_start_time, segment.audio_end_time) {
@@ -634,6 +697,8 @@ async fn run_retranscription<R: Runtime>(
         meeting_id
     );
 
+    segments.extend(kept);
+    segments.sort_by(|a, b| a.audio_start_time.partial_cmp(&b.audio_start_time).unwrap_or(std::cmp::Ordering::Equal));
     // Write updated transcripts.json and metadata.json to the meeting folder
     emit_progress(&app, &meeting_id, "saving", 90, "Writing transcript files...");
 
@@ -1120,6 +1185,34 @@ mod tests {
     fn test_vad_redemption_time_constant() {
         // Batch processing uses 2000ms to bridge natural pauses in full-file VAD
         assert_eq!(VAD_REDEMPTION_TIME_MS, 2000);
+    }
+
+    #[tokio::test]
+    async fn enhance_keeps_the_lines_in_a_dismissed_silence() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE transcripts (id TEXT, meeting_id TEXT, transcript TEXT, timestamp TEXT, audio_start_time REAL, audio_end_time REAL, duration REAL)")
+            .execute(&pool).await.unwrap();
+        let lines = [
+            ("before", 0.0, 7.0), ("reply", 6.0, 9.2), ("padding", 5.0, 6.2), ("partly", 9.0, 12.0),
+            ("inside", 20.0, 25.0), ("short", 9.1, 9.3), ("after", 40.0, 45.0),
+        ];
+        for (id, start, end) in lines {
+            for meeting in ["m", "other"] {
+                sqlx::query("INSERT INTO transcripts VALUES (?, ?, 'text', '', ?, ?, 1.0)")
+                    .bind(format!("{meeting}-{id}")).bind(meeting).bind(start).bind(end).execute(&pool).await.unwrap();
+            }
+        }
+        let (kept, times) = lines_in_silence(read_lines(&pool, "m").await.unwrap(), &[(10.0, 40.0)]);
+        assert!(times.contains(&(9.0, 12.0)) && !times.contains(&(6.0, 9.2)), "{times:?}");
+        delete_lines_except(&mut *pool.acquire().await.unwrap(), "m", &kept).await.unwrap();
+        let left: Vec<String> = sqlx::query_scalar("SELECT id FROM transcripts WHERE meeting_id = 'm' ORDER BY id").fetch_all(&pool).await.unwrap();
+        assert_eq!(left, ["m-inside", "m-partly", "m-short"]);
+
+        // Without silence every line goes, as before.
+        let (kept, _) = lines_in_silence(read_lines(&pool, "m").await.unwrap(), &[]);
+        delete_lines_except(&mut *pool.acquire().await.unwrap(), "m", &kept).await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transcripts").fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 7, "only the other meeting's");
     }
 
     #[test]
