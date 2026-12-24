@@ -171,6 +171,8 @@ pub struct RecordingSaver {
     metadata: Arc<Mutex<Option<MeetingMetadata>>>,
     journal: Arc<Mutex<Journal>>,
     writer: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Audio on its way to the writer, which holds this while it runs.
+    queue: Arc<AsyncMutex<Option<mpsc::UnboundedReceiver<AudioChunk>>>>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     is_saving: Arc<Mutex<bool>>,
 }
@@ -187,6 +189,7 @@ impl RecordingSaver {
             metadata: Arc::new(Mutex::new(None)),
             journal: Arc::new(Mutex::new(Journal::Good)),
             writer: Arc::new(Mutex::new(None)),
+            queue: Arc::new(AsyncMutex::new(None)),
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             is_saving: Arc::new(Mutex::new(false)),
         }
@@ -313,6 +316,33 @@ impl RecordingSaver {
         }
     }
 
+    /// Called after the capture stopped: writes the audio that is still queued
+    /// or in memory, in case the app ends before the save.
+    pub async fn write_rest(&self) {
+        let writer = self.writer.lock().unwrap().take();
+        // Still there only when the app is about to end.
+        if let Some(mut writer) = writer {
+            if tokio::time::timeout(Duration::from_millis(500), &mut writer).await.is_err() {
+                warn!("The audio writer is still busy, writing what it has");
+                // Ending it frees the audio it holds, which stays in memory.
+                writer.abort();
+                let _ = writer.await;
+            }
+        }
+        if let Some(audio) = &self.incremental_saver {
+            let mut audio = audio.lock().await;
+            // A writer still running keeps its queue, and may wait for `audio`.
+            if let Ok(mut queue) = self.queue.try_lock() {
+                while let Some(Ok(chunk)) = queue.as_mut().map(|queue| queue.try_recv()) {
+                    audio.keep_chunk(chunk);
+                }
+            }
+            if let Err(e) = audio.write_rest().await {
+                error!("Failed to write the last audio: {}", e);
+            }
+        }
+    }
+
     /// Called at stop, before anything is written to the meeting folder: waits
     /// for the audio still queued, then moves if the folder cannot be written to.
     pub async fn secure_folder(&self) {
@@ -397,7 +427,7 @@ impl RecordingSaver {
     pub fn start_accumulation(
         &mut self,
         auto_save: bool,
-        mut receiver: mpsc::UnboundedReceiver<AudioChunk>,
+        receiver: mpsc::UnboundedReceiver<AudioChunk>,
     ) {
         if auto_save {
             info!("Initializing incremental audio saver for recording (auto-save ENABLED)");
@@ -434,8 +464,12 @@ impl RecordingSaver {
         let incremental_saver_arc = self.incremental_saver.clone();
         let save_audio = auto_save;
         let this = self.clone();
+        self.queue = Arc::new(AsyncMutex::new(Some(receiver)));
+        let queue = self.queue.clone();
 
         let writer = tokio::spawn(async move {
+            let mut queue = queue.lock().await;
+            let Some(receiver) = queue.as_mut() else { return };
             info!("Recording saver accumulation task started (save_audio: {})", save_audio);
 
             while let Some(chunk) = receiver.recv().await {
@@ -985,6 +1019,79 @@ mod lost_folder_tests {
         ready.recv().unwrap();
         saver.secure_folder().await;
         assert!(!dir.path().join("default").exists());
+    }
+
+    #[tokio::test]
+    async fn audio_written_when_the_app_ends_is_recovered() {
+        use crate::audio::incremental_saver::{has_audio_checkpoints, recover_audio_from_checkpoints};
+        for (steps, seconds) in [(vec!["30", "30", "12"], 72), (vec!["5"], 5)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (saver, _) = record(dir.path(), &steps).await;
+            saver.write_rest().await;
+            let folder = saver.get_meeting_folder().unwrap();
+            let path = folder.to_string_lossy().into_owned();
+            assert!(has_audio_checkpoints(path.clone()).await.unwrap());
+            let recovered = recover_audio_from_checkpoints(path, 48000).await.unwrap();
+            assert_eq!(seconds_with_sound(&folder.join("audio.mp4")), vec![true; seconds]);
+            assert!((recovered.estimated_duration_seconds - seconds as f64).abs() < 0.2, "{}", recovered.estimated_duration_seconds);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_writer_does_not_hold_up_the_last_audio() {
+        use crate::audio::incremental_saver::recover_audio_from_checkpoints;
+        let dir = tempfile::tempdir().unwrap();
+        let (saver, _) = record(dir.path(), &["30", "12"]).await;
+        let audio = saver.incremental_saver.clone().unwrap();
+        // Still waiting behind the write.
+        let (sender, receiver) = mpsc::unbounded_channel();
+        sender.send(tone(3)).unwrap();
+        *saver.queue.lock().await = Some(receiver);
+        let (held, ready) = tokio::sync::oneshot::channel();
+        *saver.writer.lock().unwrap() = Some(tokio::spawn(async move {
+            let _audio = audio.lock().await;
+            held.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }));
+        ready.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), saver.write_rest()).await.unwrap();
+        let folder = saver.get_meeting_folder().unwrap();
+        recover_audio_from_checkpoints(folder.to_string_lossy().into_owned(), 48000).await.unwrap();
+        assert_eq!(seconds_with_sound(&folder.join("audio.mp4")), vec![true; 45]);
+    }
+
+    #[tokio::test]
+    async fn the_last_audio_is_never_in_the_recording_twice() {
+        use crate::audio::incremental_saver::recover_audio_from_checkpoints;
+        let dir = tempfile::tempdir().unwrap();
+        // A normal stop writes it too, then saves it as a part.
+        let (saver, _) = record(dir.path(), &["30", "12", "stop"]).await;
+        saver.write_rest().await;
+        let parts = saver.get_meeting_folder().unwrap().join(".checkpoints");
+        let raw = std::fs::read(parts.join("audio_chunk_001.f32")).unwrap();
+        assert_eq!(finish(&saver).await, vec![true; 42]);
+
+        // The app ended after that save, before the raw part was removed.
+        let (saver, _) = record(dir.path(), &["30", "30"]).await;
+        let folder = saver.get_meeting_folder().unwrap();
+        std::fs::write(folder.join(".checkpoints/audio_chunk_001.f32"), raw).unwrap();
+        recover_audio_from_checkpoints(folder.to_string_lossy().into_owned(), 48000).await.unwrap();
+        assert_eq!(seconds_with_sound(&folder.join("audio.mp4")), vec![true; 42]);
+    }
+
+    #[tokio::test]
+    async fn last_audio_that_cannot_be_recovered_is_kept() {
+        use crate::audio::incremental_saver::{cleanup_checkpoints, recover_audio_from_checkpoints};
+        let dir = tempfile::tempdir().unwrap();
+        let (saver, _) = record(dir.path(), &["30", "12"]).await;
+        saver.write_rest().await;
+        let folder = saver.get_meeting_folder().unwrap();
+        let path = folder.to_string_lossy().into_owned();
+        // A folder in the way of the encoded part.
+        std::fs::create_dir(folder.join(".checkpoints/audio_chunk_001.tmp")).unwrap();
+        assert_eq!(recover_audio_from_checkpoints(path.clone(), 48000).await.unwrap().status, "success");
+        cleanup_checkpoints(path).await.unwrap();
+        assert!(folder.join(".checkpoints/audio_chunk_001.f32").exists());
     }
 
     #[tokio::test]

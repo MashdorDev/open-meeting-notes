@@ -1023,6 +1023,14 @@ pub fn run() {
                 tauri::RunEvent::Exit => {
                     log::info!("Application exiting, cleaning up resources...");
                     tauri::async_runtime::block_on(async {
+                        // Also reached at a Windows sign-out, once it can no
+                        // longer be cancelled. Windows gives about 5 s, and the
+                        // summary edit may have used 2 of them (session_end.rs).
+                        let written = tauri::async_runtime::spawn(audio::recording_commands::write_out_recording());
+                        if tokio::time::timeout(std::time::Duration::from_millis(2500), written).await.is_err() {
+                            log::error!("The last audio was not written in time");
+                        }
+
                         // Clean up database connection and checkpoint WAL
                         if let Some(app_state) = _app_handle.try_state::<state::AppState>() {
                             log::info!("Starting database cleanup...");
