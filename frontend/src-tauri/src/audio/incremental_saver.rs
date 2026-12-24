@@ -38,6 +38,9 @@ const RAW_PART: &str = "f32";
 struct EarlierPart {
     path: PathBuf,
     samples: usize,
+    /// Its folder answers, but the part is gone from it or does not play.
+    #[serde(default)]
+    unreadable: bool,
 }
 
 /// Runs a file operation off the async threads and stops waiting for it after `limit`.
@@ -165,7 +168,7 @@ impl IncrementalAudioSaver {
     pub(super) fn move_to(&mut self, meeting_folder: PathBuf) -> Result<()> {
         let checkpoints_dir = meeting_folder.join(".checkpoints");
         let parts: Vec<EarlierPart> = self.part_samples.iter().enumerate()
-            .map(|(i, &samples)| EarlierPart { path: self.checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i)), samples })
+            .map(|(i, &samples)| EarlierPart { path: self.checkpoints_dir.join(format!("audio_chunk_{:03}.mp4", i)), samples, unreadable: false })
             .collect();
         write_earlier_parts(&checkpoints_dir, &parts)?;
         self.checkpoints_dir = checkpoints_dir;
@@ -373,26 +376,42 @@ async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Resu
     let mut answering = true;
     let mut last_silence: Option<(usize, PathBuf)> = None;
     let mut missing = Vec::new();
-    for EarlierPart { path, samples } in parts {
+    for EarlierPart { path, samples, mut unreadable } in parts {
         let target = checkpoints_dir.join(path.file_name().unwrap_or_default());
         let left = budget.saturating_sub(started.elapsed());
         if answering && !left.is_zero() {
             let copied = checkpoints_dir.join("earlier_part.tmp");
             let (path, copy_to) = (path.clone(), copied.clone());
             // Renamed here, so a copy given up on cannot replace the silence later.
-            match timed(left.min(WRITE_TIMEOUT), move || Ok(std::fs::copy(&path, &copy_to)?)).await
-                .and_then(|_| Ok(std::fs::rename(&copied, &target)?))
-            {
-                Ok(()) => continue,
+            let read = timed(left.min(WRITE_TIMEOUT), move || {
+                let part = match std::fs::read(&path) {
+                    Ok(part) => part,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) => {
+                        warn!("An earlier part of the recording was deleted");
+                        return Ok(false);
+                    }
+                    // Locked, no access, offline: it may be fine later.
+                    Err(e) => return Err(e.into()),
+                };
+                if let Err(e) = check_part(&part, samples) {
+                    warn!("An earlier part of the recording is damaged: {}", e);
+                    return Ok(false);
+                }
+                std::fs::write(&copy_to, part)?;
+                Ok(true)
+            }).await;
+            match read.and_then(|whole| if whole { std::fs::rename(&copied, &target)?; Ok(true) } else { Ok(false) }) {
+                Ok(true) => continue,
+                Ok(false) => unreadable = true,
                 Err(e) => {
                     warn!("Cannot read an earlier part of the recording: {}", e);
                     answering = !timed_out(&e);
                 }
             }
         }
-        missing.push(EarlierPart { path, samples });
+        missing.push(EarlierPart { path, samples, unreadable });
         // A run before this one may have copied it.
-        if !target.exists() {
+        if !std::fs::read(&target).is_ok_and(|part| check_part(&part, samples).is_ok()) {
             let silence = checkpoints_dir.join("silence.tmp");
             // Encoding takes a quarter of a second, too long for hundreds of parts.
             match &last_silence {
@@ -407,6 +426,30 @@ async fn restore_earlier_parts(checkpoints_dir: &Path, budget: Duration) -> Resu
         warn!("{} earlier parts of the recording are missing and are silent in the audio", missing.len());
     }
     Ok(missing)
+}
+
+/// Whether all of a part plays. The merge skips a part it cannot open, which
+/// moves everything after it, and copies damaged sound as it is.
+fn check_part(part: &[u8], samples: usize) -> Result<()> {
+    use symphonia::core::{codecs::DecoderOptions, errors::Error, io::MediaSourceStream};
+    let stream = MediaSourceStream::new(Box::new(std::io::Cursor::new(part.to_vec())), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .format(&Default::default(), stream, &Default::default(), &Default::default())?.format;
+    let track = format.default_track().ok_or_else(|| anyhow!("no audio in it"))?;
+    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let mut decoded = 0;
+    loop {
+        match format.next_packet() {
+            // Lost disk blocks read as zeros, which decode as silence.
+            Ok(packet) if packet.data.iter().all(|&byte| byte == 0) => return Err(anyhow!("empty sound data")),
+            Ok(packet) => decoded += decoder.decode(&packet)?.frames(),
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // The encoder adds up to a few thousand samples.
+    anyhow::ensure!(decoded >= samples && decoded - samples < SAMPLE_RATE as usize / 2, "{} samples instead of {}", decoded, samples);
+    Ok(())
 }
 
 fn read_earlier_parts(checkpoints_dir: &Path) -> Result<Vec<EarlierPart>> {
@@ -431,14 +474,20 @@ pub(super) fn missing_audio_folder(meeting_folder: &Path) -> Result<Option<PathB
     Ok(missing.first().and_then(|part| part.path.ancestors().nth(2)).map(Path::to_path_buf))
 }
 
-/// Makes the audio again with the missing parts in their place. The current
-/// audio and the originals stay as they are until the new audio is complete.
+/// Makes the audio again with the missing parts that can be read in their
+/// place; the others stay silent and listed. The current audio stays as it is
+/// until the new audio is complete, and the originals until all are added.
 pub(super) async fn add_missing_parts(meeting_folder: &Path) -> Result<()> {
     let Some(old) = missing_audio_folder(meeting_folder)? else { return Ok(()) };
     let checkpoints_dir = meeting_folder.join(".checkpoints");
+    let listed = read_earlier_parts(&checkpoints_dir)?.len();
     let missing = restore_earlier_parts(&checkpoints_dir, Duration::MAX).await?;
-    if let Some(part) = missing.first() {
-        return Err(anyhow!("Cannot read {}. Connect the drive and try again. Nothing was changed.", part.path.display()));
+    if missing.len() == listed {
+        write_earlier_parts(&checkpoints_dir, &missing)?;
+        return Err(match missing.iter().find(|part| !part.unreadable) {
+            Some(part) => anyhow!("Cannot read {}. Check that the drive is connected and try again. Nothing was changed.", part.path.display()),
+            None => anyhow!("The files in {} are damaged or deleted. Nothing was changed.", old.display()),
+        });
     }
     let audio = meeting_folder.join("audio.mp4");
     let merged = checkpoints_dir.join("merged.tmp");
@@ -451,9 +500,12 @@ pub(super) async fn add_missing_parts(meeting_folder: &Path) -> Result<()> {
         anyhow::ensure!((before - after).abs() < 1.0, "The new audio is {:.0} s long instead of {:.0} s. Nothing was changed.", after, before);
     }
     std::fs::rename(&merged, &audio)?;
-    write_earlier_parts(&checkpoints_dir, &[])?;
-    info!("Added the missing parts to the recording");
-    if let Err(e) = std::fs::remove_dir_all(&checkpoints_dir) {
+    write_earlier_parts(&checkpoints_dir, &missing)?;
+    info!("Added {} missing parts to the recording, {} left", listed - missing.len(), missing.len());
+    if !missing.is_empty() {
+        return Ok(());
+    }
+    if let Err(e) = cleanup_checkpoints(meeting_folder.to_string_lossy().into_owned()).await {
         warn!("Failed to clean up checkpoints: {}", e);
     }
     if checked {
