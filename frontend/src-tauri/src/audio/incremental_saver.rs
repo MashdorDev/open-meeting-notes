@@ -31,6 +31,8 @@ const SAMPLE_RATE: u32 = 48000;
 /// first one. After the save it lists those that are silent in audio.mp4, and
 /// .checkpoints stays, so they can be added later.
 const EARLIER_PARTS_FILE: &str = "earlier_parts.json";
+/// The extension of a last part written as raw f32 samples when the app ended.
+const RAW_PART: &str = "f32";
 
 #[derive(Serialize, Deserialize)]
 struct EarlierPart {
@@ -112,6 +114,11 @@ impl IncrementalAudioSaver {
         self.write_if_due().await
     }
 
+    /// Adds a chunk without saving a checkpoint, for `write_rest`.
+    pub(super) fn keep_chunk(&mut self, chunk: AudioChunk) {
+        self.checkpoint_buffer.push(AudioData { data: chunk.data });
+    }
+
     /// Saves a checkpoint when 30 seconds are waiting. After a failed write the
     /// audio stays in the buffer and goes into the next try.
     pub(super) async fn write_if_due(&mut self) -> Result<()> {
@@ -132,6 +139,21 @@ impl IncrementalAudioSaver {
             self.next_write_samples = self.checkpoint_interval_samples;
         }
 
+        Ok(())
+    }
+
+    /// Writes the audio still in memory, for when the app ends before the save.
+    /// As raw samples: there is little time left, and Windows may not start
+    /// ffmpeg while it signs out. The recovery makes a normal part of it.
+    pub(super) async fn write_rest(&self) -> Result<()> {
+        let audio: Vec<f32> = self.checkpoint_buffer.iter().flat_map(|c| &c.data).copied().collect();
+        if audio.is_empty() {
+            return Ok(());
+        }
+        let part = self.checkpoints_dir.join(format!("audio_chunk_{:03}.{}", self.checkpoint_count, RAW_PART));
+        let seconds = audio.len() as f32 / self.sample_rate as f32;
+        timed(WRITE_TIMEOUT, move || Ok(std::fs::write(part, bytemuck::cast_slice(&audio))?)).await?;
+        info!("Wrote the last {:.2}s of audio", seconds);
         Ok(())
     }
 
@@ -191,6 +213,10 @@ impl IncrementalAudioSaver {
             self.failures = if timed_out(&e) { MAX_FAILURES } else { self.failures + 1 };
             return Err(e);
         }
+
+        // Not in the write above: one left behind when the app ends would remove
+        // a raw part that has more audio than it saved.
+        let _ = std::fs::remove_file(self.checkpoints_dir.join(format!("audio_chunk_{:03}.{}", self.checkpoint_count, RAW_PART)));
 
         let duration_seconds = samples as f32 / self.sample_rate as f32;
         self.failures = 0;
@@ -480,6 +506,26 @@ pub struct AudioRecoveryStatus {
     pub message: String,
 }
 
+/// Makes a normal part of the audio written when the app ended.
+fn encode_raw_parts(checkpoints_dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(checkpoints_dir)? {
+        let raw = entry?.path();
+        if raw.extension().and_then(|s| s.to_str()) != Some(RAW_PART) {
+            continue;
+        }
+        let mut bytes = std::fs::read(&raw)?;
+        // A write cut off by the sign-out can end inside a sample.
+        bytes.truncate(bytes.len() / 4 * 4);
+        if !bytes.is_empty() {
+            let encoded = raw.with_extension("tmp");
+            encode_single_audio(&bytes, SAMPLE_RATE, 1, &encoded)?;
+            std::fs::rename(&encoded, raw.with_extension("mp4"))?;
+        }
+        std::fs::remove_file(&raw)?;
+    }
+    Ok(())
+}
+
 /// Marks a recovered meeting's metadata.json completed, with the recovered
 /// audio's length when known. Left alone when the file is missing or unreadable.
 fn mark_recovered(folder: &Path, duration_seconds: Option<f64>) {
@@ -564,6 +610,9 @@ pub async fn recover_audio_from_checkpoints(
         if let Err(e) = restored {
             warn!("Failed to restore the parts from before the folder change: {}", e);
         }
+        if let Err(e) = encode_raw_parts(&checkpoints_dir) {
+            error!("Failed to recover the last audio before the app ended: {}", e);
+        }
     }
 
     // Scan for checkpoint files
@@ -642,6 +691,7 @@ pub async fn recover_audio_from_checkpoints(
         Ok(output) if output.status.success() => {
             // Clean up concat file
             let _ = std::fs::remove_file(concat_file_path);
+            let estimated_duration = extract_duration_from_metadata(&output_path).unwrap_or(estimated_duration);
 
             info!("Successfully recovered audio from {} checkpoints", chunk_count);
             if !live {
@@ -695,6 +745,15 @@ pub async fn cleanup_checkpoints(meeting_folder: String) -> Result<(), String> {
     }
 
     if checkpoints_dir.exists() {
+        // Still there when the recovery could not make a normal part of it.
+        if std::fs::read_dir(&checkpoints_dir)
+            .map_err(|e| format!("Failed to read checkpoints directory: {}", e))?
+            .flatten()
+            .any(|entry| entry.path().extension().and_then(|s| s.to_str()) == Some(RAW_PART))
+        {
+            warn!("Keeping the checkpoints: the last audio is not in the recording");
+            return Ok(());
+        }
         std::fs::remove_dir_all(&checkpoints_dir)
             .map_err(|e| format!("Failed to remove checkpoints directory: {}", e))?;
         info!("Successfully cleaned up checkpoints directory");
@@ -706,7 +765,7 @@ pub async fn cleanup_checkpoints(meeting_folder: String) -> Result<(), String> {
 }
 
 /// Check if a meeting folder has audio checkpoint files
-/// Returns true if .checkpoints/ directory exists and contains .mp4 files
+/// Returns true if .checkpoints/ directory exists and contains audio parts
 #[tauri::command]
 pub async fn has_audio_checkpoints(meeting_folder: String) -> Result<bool, String> {
     let folder_path = PathBuf::from(&meeting_folder);
@@ -717,15 +776,14 @@ pub async fn has_audio_checkpoints(meeting_folder: String) -> Result<bool, Strin
         return Ok(false);
     }
 
-    // Scan for .mp4 checkpoint files
-    let has_mp4_files = std::fs::read_dir(&checkpoints_dir)
+    let has_parts = std::fs::read_dir(&checkpoints_dir)
         .map_err(|e| format!("Failed to read checkpoints directory: {}", e))?
         .filter_map(|entry| entry.ok())
         .any(|entry| {
-            entry.path().extension().and_then(|s| s.to_str()) == Some("mp4")
+            matches!(entry.path().extension().and_then(|s| s.to_str()), Some("mp4" | RAW_PART))
         });
 
-    Ok(has_mp4_files)
+    Ok(has_parts)
 }
 
 #[cfg(test)]

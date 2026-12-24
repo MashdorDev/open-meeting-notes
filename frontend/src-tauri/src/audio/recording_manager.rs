@@ -583,6 +583,11 @@ impl RecordingManager {
         });
     }
 
+    /// Writes the audio still in memory, in case the app ends before the save
+    pub async fn write_rest(&mut self) {
+        self.recording_saver.write_rest().await;
+    }
+
     /// Makes sure the meeting folder can be written to, or moves the recording
     pub async fn secure_folder(&mut self) {
         self.recording_saver.secure_folder().await;
