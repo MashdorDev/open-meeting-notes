@@ -188,8 +188,9 @@ pub fn fold_extra_voices(
     let order: Vec<String> = heard.iter().map(|v| v.label.clone()).collect();
     let (mut kept, mut others): (Vec<_>, Vec<_>) = heard.into_iter().partition(|v| own_voice.contains(&v.label));
     let own = kept.len();
-    // Largest first, so a voice joins the one with the steadier average.
-    others.sort_by_key(|v| std::cmp::Reverse(v.lines));
+    // Most lines in the average first: the voice joined into keeps its
+    // embedding, and `lines` also counts replies that never shaped one.
+    others.sort_by_key(|v| std::cmp::Reverse((v.segments, v.lines)));
     for voice in others {
         let same = closest_voice(&voice, &kept[own..])
             .filter(|(similarity, _)| *similarity >= SAME_VOICE_SIMILARITY)
@@ -593,7 +594,13 @@ mod tests {
             assert_eq!(folds, HashMap::from([("Speaker 2".into(), to("Speaker 1"))]));
         }
 
-        // Nor are voices that match two different people; one name carries over.
+        // One long line and many short replies: the steadier voice is kept.
+        let mut replies = voices.clone();
+        replies[0].lines = 60;
+        let (kept, _) = fold_extra_voices(replies, &[]);
+        assert_eq!((kept[0].lines, &kept[0].embedding), (100, &voices[2].embedding));
+
+        // Voices that match two different people stay apart; one name carries over.
         let mut named = voices.clone();
         named[0].name = to("Ana");
         assert_eq!(fold_extra_voices(named.clone(), &[]).0[0].name, to("Ana"));
