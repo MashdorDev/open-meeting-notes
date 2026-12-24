@@ -873,7 +873,8 @@ mod journal_tests {
 mod lost_folder_tests {
     use super::*;
     use crate::audio::ffmpeg::find_ffmpeg_path;
-    use crate::audio::incremental_saver::add_missing_parts;
+    use crate::audio::incremental_saver::{add_missing_parts, dismiss_missing_parts, missing_audio, silent_times, MissingState};
+    use crate::audio::retranscription::find_audio_to_transcribe;
     use crate::audio::recording_state::DeviceType;
 
     /// Quieter when `seconds` is odd, to tell parts apart.
@@ -1014,8 +1015,19 @@ mod lost_folder_tests {
         let audio = folder.join("audio.mp4");
         let length = decode(&audio).len();
         let old = missing_audio_folder(&folder).unwrap().unwrap();
+        let state = || async { missing_audio(&folder).await.unwrap().map(|missing| missing.state) };
 
+        // Not connected: dismissing lasts only until the folder is back.
+        assert_eq!(state().await, Some(MissingState::Unreachable));
+        assert!(find_audio_to_transcribe(&folder).is_err());
+        dismiss_missing_parts(&folder, true).unwrap();
+        assert_eq!(state().await, None);
+        assert_eq!(find_audio_to_transcribe(&folder).unwrap().1.len(), 3);
         std::fs::rename(dir.path().join("gone"), dir.path().join("drive")).unwrap();
+        dismiss_missing_parts(&folder, false).unwrap();
+        assert_eq!(state().await, None, "closed with the folder there");
+        dismiss_missing_parts(&folder, true).unwrap();
+        assert_eq!(state().await, Some(MissingState::Available));
 
         // The container is whole, but the sound in it is lost.
         let part = |i: usize| old.join(format!(".checkpoints/audio_chunk_{i:03}.mp4"));
@@ -1028,21 +1040,30 @@ mod lost_folder_tests {
         std::fs::remove_file(part(2)).unwrap();
         // Something that is there but cannot be read now is not called damaged.
         std::fs::create_dir(part(2)).unwrap();
-        add_missing_parts(&folder).await.unwrap();
+        assert!(!add_missing_parts(&folder).await.unwrap(), "not all of it");
+        assert_eq!(state().await, Some(MissingState::Available));
+        assert_eq!(find_audio_to_transcribe(&folder).unwrap().1.len(), 2, "still allowed");
         assert!(add_missing_parts(&folder).await.unwrap_err().to_string().contains("Check that the drive"));
         std::fs::remove_dir(part(2)).unwrap();
         let sound = [vec![true; 30], vec![false; 61], vec![true; 45]].concat();
         assert_eq!(seconds_with_sound(&audio), sound);
         assert_eq!(decode(&audio).len(), length);
         assert!(std::fs::read(part(1)).unwrap() == damaged && part(0).exists(), "the originals stay");
+        let silent = silent_times(&folder).unwrap();
+        assert!((silent[0].0 - 30.0).abs() < 0.2 && (silent[1].1 - 91.0).abs() < 0.2, "{silent:?}");
 
+        // The audio stays, and the notice can be closed.
         let before = std::fs::read(&audio).unwrap();
         assert!(add_missing_parts(&folder).await.unwrap_err().to_string().contains("damaged or deleted"));
         assert!(std::fs::read(&audio).unwrap() == before);
+        assert_eq!(state().await, Some(MissingState::Unreadable));
+        dismiss_missing_parts(&folder, false).unwrap();
+        assert_eq!(state().await, None);
+        assert_eq!(find_audio_to_transcribe(&folder).unwrap(), (audio.clone(), silent));
 
         std::fs::write(part(1), &whole).unwrap();
         std::fs::write(part(2), &deleted).unwrap();
-        add_missing_parts(&folder).await.unwrap();
+        assert!(add_missing_parts(&folder).await.unwrap());
         assert_eq!(seconds_with_sound(&audio), vec![true; 136]);
         assert!(!folder.join(".checkpoints").exists() && !old.exists());
     }

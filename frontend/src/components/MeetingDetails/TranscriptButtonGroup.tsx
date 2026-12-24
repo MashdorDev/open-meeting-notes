@@ -137,7 +137,7 @@ export function TranscriptButtonGroup({
     if (onRefetchTranscripts) {
       await onRefetchTranscripts();
     }
-    // Retranscribing replaces every line, so no live text is left.
+    // Retranscribing replaces the lines, except where the audio is silent.
     await checkLiveText();
   }, [onRefetchTranscripts, checkLiveText]);
 
