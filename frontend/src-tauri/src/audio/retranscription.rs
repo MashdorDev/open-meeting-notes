@@ -254,6 +254,15 @@ fn carried_speaker_name(
         .map(|(name, covered, pinned_covered)| (name.to_string(), pinned_covered > covered / 2.0))
 }
 
+/// The audio to transcribe again. Refused while parts of it are missing: they
+/// are silent there, and the live lines for that time would lose their words.
+pub(crate) fn find_complete_audio(folder: &Path) -> Result<PathBuf> {
+    if super::incremental_saver::missing_audio_folder(folder)?.is_some() {
+        return Err(anyhow!("part of the recording is silent, add the missing audio first"));
+    }
+    find_audio_file(folder)
+}
+
 /// Find audio file in meeting folder
 /// Tries common names first, then scans for any file with an audio extension
 pub(crate) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
@@ -296,7 +305,7 @@ async fn run_retranscription<R: Runtime>(
     provider: Option<String>,
 ) -> Result<RetranscriptionResult> {
     let folder_path = PathBuf::from(&meeting_folder_path);
-    let audio_path = find_audio_file(&folder_path)?;
+    let audio_path = find_complete_audio(&folder_path)?;
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
