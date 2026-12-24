@@ -48,6 +48,11 @@ const MIN_OVERLAP_MIC_SPEECH_MS: f64 = 300.0;
 /// Share of system speech needed for a segment to count as both sides talking.
 const MIN_OVERLAP_SYS_SPEECH_SHARE: f64 = 0.2;
 
+/// System speech, in ms and without the VAD's padding, that is enough
+/// whatever its share: a one second remark inside 12 s of the user talking is
+/// a share of 15% and went to the user (seen live, 2026-12-23).
+const MIN_OVERLAP_SYS_SPEECH_MS: f64 = 500.0;
+
 /// A mic quieter than the system channel is still the local user when it is
 /// this many times (12 dB) above the echo the mic carries. The echo level is
 /// measured here, on the mic as compared (after cancellation and loudness
@@ -58,9 +63,10 @@ const MIN_OVERLAP_SYS_SPEECH_SHARE: f64 = 0.2;
 /// a ratio under 0.01 and replies 0.035 to 0.06 against 0.07 to 0.13.
 const ECHO_MARGIN: f64 = 4.0;
 
-/// With the other side not talking, the mic must be at least this share of
-/// the system level while it speaks (6 dB under) to be the user's.
-const MIC_OVER_QUIET_SIDE: f64 = 0.5;
+/// The mic must be at least this share of the system level while it speaks
+/// (6 dB under) to be the user's when the other side is not talking, or when
+/// only the windows without mic speech show that the echo is low.
+const MIC_NEAR_SYSTEM: f64 = 0.5;
 
 /// A stretch of mic speech with less than this inside a split segment (the
 /// end of the previous sentence crossing its start, a blip) is not sent on
@@ -81,6 +87,11 @@ const ECHO_HISTORY_MS: f64 = 30_000.0;
 /// Windows with computer audio needed before the echo level is trusted
 /// (6 s at 600 ms each); until then the mic must out-level the system.
 const MIN_ECHO_WINDOWS: usize = 10;
+
+/// Windows with computer audio and no mic speech needed to measure the echo
+/// from those alone. Few, because a user who talks most of the time leaves
+/// few.
+const MIN_LISTENING_WINDOWS: usize = 3;
 
 /// Windows and speech intervals older than this behind the newest window are
 /// dropped (about 23 MB of raw audio at 48 kHz). Live VAD segments are capped
@@ -249,6 +260,9 @@ impl SpeakerEnergyTimeline {
             .sum();
         let mic_speech_share =
             speech_share(&self.mic_speech, mic_speech_since, self.elapsed_ms, start_ms, end_ms);
+        let sys_speech_ms: f64 = unpadded(&self.sys_speech, sys_speech_since, self.elapsed_ms)
+            .map(|(s, e)| overlap(start_ms, end_ms, s, e))
+            .sum();
         let sys_speech_share =
             speech_share(&self.sys_speech, sys_speech_since, self.elapsed_ms, start_ms, end_ms);
         let system_active = sys_rms >= SYSTEM_SILENCE_RMS;
@@ -263,14 +277,16 @@ impl SpeakerEnergyTimeline {
         };
         // Mic speech that is the local user, not speaker echo: louder than the
         // system channel, or well above the echo the mic carries.
-        let mic_is_user = mic_rms_in_speech >= sys_rms_in_speech
-            || (mic_rms_in_speech >= MIN_REPLY_MIC_RMS
-                && self.echo_ratio(end_ms).is_some_and(|echo| {
-                    mic_rms_in_speech >= sys_rms_in_speech * echo * ECHO_MARGIN
-                }));
+        let exceeds = |echo: f64| mic_rms_in_speech >= sys_rms_in_speech * echo * ECHO_MARGIN;
+        let near_system = mic_rms_in_speech >= sys_rms_in_speech * MIC_NEAR_SYSTEM;
+        let above_echo = mic_rms_in_speech >= MIN_REPLY_MIC_RMS
+            && (self.echo_ratio(end_ms).is_some_and(exceeds)
+                || (near_system && self.listening_echo_ratio(end_ms, &speech).is_some_and(exceeds)));
+        let mic_is_user = mic_rms_in_speech >= sys_rms_in_speech || above_echo;
         let both_spoke = system_active
             && mic_speech_ms >= MIN_OVERLAP_MIC_SPEECH_MS
-            && sys_speech_share >= MIN_OVERLAP_SYS_SPEECH_SHARE
+            && (sys_speech_share >= MIN_OVERLAP_SYS_SPEECH_SHARE
+                || sys_speech_ms >= MIN_OVERLAP_SYS_SPEECH_MS)
             && mic_is_user
             && self.covers(start_ms);
         let attribution = if both_spoke {
@@ -285,11 +301,8 @@ impl SpeakerEnergyTimeline {
                 // level, since the system VAD (0.5) misses speech under music
                 // that the mic VAD (0.25) hears in the echo.
                 || (sys_speech_share < MIN_OVERLAP_SYS_SPEECH_SHARE
-                    && mic_rms_in_speech >= sys_rms_in_speech * MIC_OVER_QUIET_SIDE
-                    && mic_rms_in_speech >= MIN_REPLY_MIC_RMS
-                    && self.echo_ratio(end_ms).is_some_and(|echo| {
-                        mic_rms_in_speech >= sys_rms_in_speech * echo * ECHO_MARGIN
-                    })))
+                    && near_system
+                    && above_echo))
         {
             Attribution::Single(DeviceType::Microphone)
         } else {
@@ -328,17 +341,36 @@ impl SpeakerEnergyTimeline {
     /// Median mic/system level over the windows with computer audio in the
     /// `ECHO_HISTORY_MS` before `end_ms`; None until there are enough.
     fn echo_ratio(&self, end_ms: f64) -> Option<f64> {
+        self.median_ratio(MIN_ECHO_WINDOWS, |w| w.end_ms <= end_ms + 1.0 && w.end_ms > end_ms - ECHO_HISTORY_MS)
+    }
+
+    /// The same over every kept window before `end_ms` that no mic speech
+    /// touches. When the user does most of the talking, `echo_ratio` measures
+    /// the user's own voice: on the 2026-12-23 call it rose to 0.3 to 1.8, with
+    /// 0.005 to 0.05 in these windows, and the user's words next to a reply
+    /// went to the other side. Echo the mic VAD always hears as speech leaves
+    /// no such windows, so this is None and `echo_ratio` decides.
+    fn listening_echo_ratio(&self, end_ms: f64, mic_speech: &[(f64, f64)]) -> Option<f64> {
+        self.median_ratio(MIN_LISTENING_WINDOWS, |w| {
+            w.end_ms <= end_ms + 1.0
+                && !mic_speech.iter().any(|&(s, e)| overlap(w.start_ms, w.end_ms, s, e) > 0.0)
+        })
+    }
+
+    /// Median mic/system level over the windows with computer audio that
+    /// `include` picks; None if there are fewer than `min_windows`.
+    fn median_ratio(&self, min_windows: usize, include: impl Fn(&Window) -> bool) -> Option<f64> {
         let mut ratios: Vec<f64> = self
             .windows
             .iter()
-            .filter(|w| w.end_ms <= end_ms + 1.0 && w.end_ms > end_ms - ECHO_HISTORY_MS)
+            .filter(|w| include(w))
             .filter_map(|w| {
                 let n = w.mic.len().max(w.sys.len()) as f64;
                 let (mic, sys) = ((w.mic_sum_sq / n).sqrt(), (w.sys_sum_sq / n).sqrt());
                 (sys >= SYSTEM_SILENCE_RMS).then(|| mic / sys)
             })
             .collect();
-        if ratios.len() < MIN_ECHO_WINDOWS {
+        if ratios.len() < min_windows {
             return None;
         }
         ratios.sort_by(f64::total_cmp);
@@ -714,6 +746,74 @@ mod tests {
         mic_speech(&mut t, 0.0, 1500.0);
         t.add_sys_speech(0.0, 2400.0);
         assert_eq!(label(&t, 0.0, 2400.0), SYS);
+    }
+
+    /// 6 s of listening with `echo` in the mic, then 24 s of mic speech at
+    /// `mic` with computer audio at 0.057 under it. The last 6 s are the
+    /// segment, with the other side talking for `reply_ms` at its end.
+    fn after_a_long_turn(echo: f32, mic: f32, reply_ms: f64) -> Attribution {
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..10 {
+            t.push_window(&tone(echo * 0.057), &tone(0.057), RATE);
+        }
+        for _ in 0..40 {
+            t.push_window(&tone(mic), &tone(0.057), RATE);
+        }
+        mic_speech(&mut t, 6_600.0, 30_000.0);
+        if reply_ms > 0.0 {
+            t.add_sys_speech(30_000.0 - reply_ms - PRE_SPEECH_PAD_MS, 30_000.0 + POST_SPEECH_PAD_MS);
+        }
+        label(&t, 24_000.0, 30_000.0)
+    }
+
+    #[test]
+    fn a_reply_right_after_a_long_turn_is_split() {
+        // Seen live (2026-12-23, headphones): the end of the user's sentence
+        // at 0.05 and the reply at 0.057 in one segment. The user had talked
+        // for most of the last 30 s, so the mic's median was the user's voice.
+        assert_eq!(after_a_long_turn(0.01, 0.05, 3_600.0), Attribution::Split);
+        // The same with no speech on the system channel.
+        assert_eq!(after_a_long_turn(0.01, 0.05, 0.0), MIC);
+    }
+
+    #[test]
+    fn echo_on_speakers_after_a_long_turn_stays_system() {
+        // Uncancelled echo at 0.8 of the system level, some of it heard as
+        // mic speech: the windows without mic speech carry it too.
+        assert_eq!(after_a_long_turn(0.8, 0.046, 3_600.0), SYS);
+        assert_eq!(after_a_long_turn(0.8, 0.046, 0.0), SYS);
+        // Cancelled echo with a louder residue, still far below the system.
+        assert_eq!(after_a_long_turn(0.01, 0.02, 3_600.0), SYS);
+    }
+
+    #[test]
+    fn echo_always_heard_as_mic_speech_stays_system() {
+        // No window without mic speech, so nothing says the echo is low.
+        let mut t = SpeakerEnergyTimeline::default();
+        for _ in 0..50 {
+            t.push_window(&tone(0.046), &tone(0.057), RATE);
+        }
+        mic_speech(&mut t, 0.0, 30_000.0);
+        t.add_sys_speech(0.0, 30_000.0);
+        assert_eq!(label(&t, 24_000.0, 30_000.0), SYS);
+    }
+
+    #[test]
+    fn a_short_remark_inside_a_long_turn_is_split() {
+        // Seen live (2026-12-23): about 1 s of the other side in 12 s of the
+        // user, a share of 15%.
+        let remark = |ms: f64| {
+            let mut t = SpeakerEnergyTimeline::default();
+            for i in 0..20 {
+                t.push_window(&tone(0.063), &tone(if i == 10 || i == 11 { 0.08 } else { 0.0 }), RATE);
+            }
+            mic_speech(&mut t, 0.0, 12_000.0);
+            t.add_sys_speech(6_000.0 - PRE_SPEECH_PAD_MS, 6_000.0 + ms + POST_SPEECH_PAD_MS);
+            label(&t, 0.0, 12_000.0)
+        };
+        assert_eq!(remark(1_050.0), Attribution::Split);
+        // A blip is not worth a clip of its own.
+        assert_eq!(remark(300.0), MIC);
     }
 
     #[test]
