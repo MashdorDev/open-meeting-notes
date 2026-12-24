@@ -293,6 +293,25 @@ fn gpu_model_params(model_path: &Path, context_size: u32) -> Option<LlamaModelPa
     Some(*Pin::into_inner(params))
 }
 
+/// The first call into a missing delay-loaded DLL ends the process, so llama.cpp
+/// must not try Vulkan then.
+#[cfg(all(windows, feature = "vulkan"))]
+fn disable_missing_vulkan() {
+    extern "system" {
+        fn LoadLibraryA(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    }
+    extern "C" {
+        // std::env::set_var does not reach getenv in C code
+        fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
+    }
+    unsafe {
+        if LoadLibraryA(c"vulkan-1.dll".as_ptr()).is_null() {
+            eprintln!("vulkan-1.dll not found, using the CPU");
+            _putenv_s(c"GGML_DISABLE_VULKAN".as_ptr(), c"1".as_ptr());
+        }
+    }
+}
+
 fn context_params(context_size: u32) -> Result<LlamaContextParams> {
     // Calculate thread count (conservative default: max(1, (Cores / 2) + 2))
     // This ensures the UI thread is never starved
@@ -637,6 +656,8 @@ fn main() -> Result<()> {
         idle_timeout_secs
     );
 
+    #[cfg(all(windows, feature = "vulkan"))]
+    disable_missing_vulkan();
     let mut state = ModelState::new()?;
 
     let stdin = io::stdin();
