@@ -1,0 +1,8 @@
+<Project>
+  <!-- llama-cpp-sys-2 turns MSBuild file tracking off for Vulkan. Parallel custom
+       steps then ignore their order, and the shader generator is installed before
+       it is built. Copy this file above the build folder as Directory.Build.targets. -->
+  <ItemGroup>
+    <CustomBuild Update="@(CustomBuild)"><BuildInParallel>false</BuildInParallel></CustomBuild>
+  </ItemGroup>
+</Project>

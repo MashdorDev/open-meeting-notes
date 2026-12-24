@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -223,24 +223,7 @@ pub async fn generate_with_builtin(
 
     log::info!("Sending generation request to sidecar");
 
-    // Race between send_request and cancellation token
-    let response_json = if let Some(token) = cancellation_token {
-        tokio::select! {
-            result = manager.send_request(request_json, timeout) => {
-                result?
-            }
-            _ = token.cancelled() => {
-                log::warn!("Generation cancelled by user, shutting down sidecar");
-                // Shutdown sidecar to stop generation immediately
-                if let Err(e) = manager.shutdown().await {
-                    log::error!("Failed to shutdown sidecar during cancellation: {}", e);
-                }
-                return Err(anyhow!("Generation cancelled by user"));
-            }
-        }
-    } else {
-        manager.send_request(request_json, timeout).await?
-    };
+    let response_json = send_or_cancel(&manager, request_json, timeout, cancellation_token).await?;
 
     // Check cancellation before parsing response
     if let Some(token) = cancellation_token {
@@ -267,27 +250,50 @@ pub async fn generate_with_builtin(
     }
 }
 
-/// Whether the helper can run the model on a GPU. Starts the helper for the
-/// first call; the answer holds until the app quits.
+/// Sends a request. A cancel stops the helper, which ends its work at once.
+async fn send_or_cancel(
+    manager: &SidecarManager,
+    request_json: String,
+    timeout: Duration,
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<String> {
+    let Some(token) = cancellation_token else {
+        return manager.send_request(request_json, timeout).await;
+    };
+    tokio::select! {
+        result = manager.send_request(request_json, timeout) => result,
+        _ = token.cancelled() => {
+            log::warn!("Generation cancelled by user, shutting down sidecar");
+            if let Err(e) = manager.shutdown().await {
+                log::error!("Failed to shutdown sidecar during cancellation: {}", e);
+            }
+            Err(anyhow!("Generation cancelled by user"))
+        }
+    }
+}
+
+/// Whether the helper runs this model on a GPU. Loads the model to find out:
+/// that depends on the GPU memory that is free at that moment.
 pub async fn helper_has_gpu(
     app_data_dir: &PathBuf,
     model_name: &str,
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<bool> {
-    static HAS_GPU: OnceLock<bool> = OnceLock::new();
-    if let Some(gpu) = HAS_GPU.get() {
-        return Ok(*gpu);
-    }
-
+    let model_def =
+        models::get_model_by_name(model_name).ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
     let model_path = get_cached_model_path(app_data_dir, model_name)?;
     let manager = get_or_init_sidecar_manager(app_data_dir).await?;
     let _turn = take_turn(&manager, cancellation_token).await?;
-    manager.ensure_running(model_path).await?;
-    let response = manager
-        .send_request(r#"{"type":"ping"}"#.to_string(), Duration::from_secs(30))
-        .await?;
+    manager.ensure_running(model_path.clone()).await?;
+    let request = serde_json::json!({
+        "type": "ping",
+        "model_path": model_path,
+        "context_size": model_def.context_size,
+    });
+    let timeout = Duration::from_secs(120);
+    let response = send_or_cancel(&manager, request.to_string(), timeout, cancellation_token).await?;
     match serde_json::from_str(&response)? {
-        Response::Pong { gpu: Some(gpu) } => Ok(*HAS_GPU.get_or_init(|| gpu)),
+        Response::Pong { gpu: Some(gpu) } => Ok(gpu),
         _ => Err(anyhow!("The helper did not name its device: {}", response)),
     }
 }
