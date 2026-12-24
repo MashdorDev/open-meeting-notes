@@ -145,6 +145,7 @@ fn finalize_recording_start() {
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
     *RECORDING_STARTED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     RECORDING_SESSION.fetch_add(1, Ordering::SeqCst);
+    LAST_AUDIO_WRITTEN.store(false, Ordering::SeqCst);
     IS_RECORDING.store(true, Ordering::SeqCst);
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
@@ -153,6 +154,8 @@ fn finalize_recording_start() {
 
 // Global recording manager and transcription task to keep them alive during recording
 static RECORDING_MANAGER: Mutex<Option<RecordingManager>> = Mutex::new(None);
+/// A running stop has written the audio that was still in memory.
+static LAST_AUDIO_WRITTEN: AtomicBool = AtomicBool::new(false);
 static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<crate::diarization::FinishedSpeakers>>> = Mutex::new(None);
 
 // Listener ID for proper cleanup - prevents microphone from staying active after recording stops
@@ -896,6 +899,38 @@ pub async fn stop_recording<R: Runtime>(
     stop_recording_for_session(app, args, None).await
 }
 
+/// The app is about to end with a recording running: stops the capture and
+/// writes the last audio. Merging and transcribing the rest take too long for a
+/// Windows sign-out, and the recovery at the next start does both.
+pub async fn write_out_recording() {
+    let taken = {
+        let mut manager = RECORDING_MANAGER.lock().unwrap_or_else(|p| p.into_inner());
+        take_for_stop(&mut manager, &IS_RECORDING_STOPPING, IS_RECORDING.load(Ordering::SeqCst), |_| true)
+    };
+    let (mut manager, _stopping_guard) = match taken {
+        Ok(Ok(taken)) => taken,
+        Ok(Err(StopOutcome::AlreadyStopping)) => {
+            // The caller gives up on this after a while.
+            while IS_RECORDING_STOPPING.load(Ordering::SeqCst) && !LAST_AUDIO_WRITTEN.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            return;
+        }
+        _ => return,
+    };
+    #[cfg(target_os = "linux")]
+    manager.request_capture_finish();
+    // A device list or a model that hangs must not cost the audio in memory.
+    match tokio::time::timeout(std::time::Duration::from_millis(1200), manager.stop_streams_and_force_flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => error!("Failed to stop the audio streams before exit: {}", e),
+        Err(_) => error!("The audio streams did not stop in time before exit"),
+    }
+    manager.write_rest().await;
+    // Back in its place: lines transcribed until the end still go to the journal.
+    *RECORDING_MANAGER.lock().unwrap_or_else(|p| p.into_inner()) = Some(manager);
+}
+
 async fn stop_recording_for_session<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
@@ -957,6 +992,9 @@ async fn stop_recording_for_session<R: Runtime>(
     // anything is written to the folder.
     if let Some(manager) = manager_for_cleanup.as_mut() {
         manager.secure_folder().await;
+        // The transcript below can take minutes, and the app can end meanwhile.
+        manager.write_rest().await;
+        LAST_AUDIO_WRITTEN.store(true, Ordering::SeqCst);
     }
     // Written before the stop result is checked, so a meeting recovered after
     // a failed stop still has them.
