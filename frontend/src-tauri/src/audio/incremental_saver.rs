@@ -524,7 +524,7 @@ pub async fn recover_audio_from_checkpoints(
     // follows reads the folds this writes, as after a clean stop.
     match crate::diarization::voiceprints::finish_live_voices(&folder_path) {
         Ok(0) => {}
-        Ok(folded) => info!("Recovered the meeting's voices and folded {} one-line voices", folded),
+        Ok(folded) => info!("Recovered the meeting's voices and folded {} extra voices", folded),
         Err(e) => warn!("Failed to recover the meeting's voices: {}", e),
     }
     // After the folds, which it applies. Never for the meeting being

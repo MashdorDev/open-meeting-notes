@@ -85,7 +85,7 @@ Live diarization runs beside transcription ([diarization/](../frontend/src-tauri
 | --- | --- | --- |
 | `speakers-live.json` | every 30 s while recording, when the voices changed | the voices so far, so a crash does not lose them; removed on a clean stop |
 | `speakers.json` | at stop | one voiceprint per label, plus any name guessed for it |
-| `speaker-folds.json` | at stop | labels with a single line, folded into their closest voice (or unlabelled) |
+| `speaker-folds.json` | at stop | labels with a single line, folded into their closest voice (or unlabelled), and labels that turned out to be the same voice as a larger one |
 | `own-voice.json` | at stop | call-side labels that are really the user's own voice coming back through the call |
 
 Saving the transcript applies the folds and the own-voice list. Names the user gives in the speaker dialog are stored on the lines (`speaker_name`) and become voice samples, so a later meeting can guess the same name when that voice returns (`speaker-guesses` event). A guess is never written to `speaker_name` until the user confirms it.

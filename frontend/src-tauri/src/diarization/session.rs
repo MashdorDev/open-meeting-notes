@@ -18,6 +18,14 @@ const MIN_SAMPLES_FOR_EMBEDDING: usize = 16_000;
 /// A short line may only join a voice already heard; one that matches no
 /// one gets no label rather than the previous speaker's.
 const MIN_SAMPLES_FOR_NEW_SPEAKER: usize = 40_000;
+/// Speech a line must hold to start or move a voice (1 s). A "Yeah" padded
+/// with silence to 2.7 s embeds mostly as silence: in a two-person call such
+/// lines became two extra speakers, 0.52 and 0.06 from the voice they were.
+const MIN_SPEECH_FOR_NEW_SPEAKER: usize = 16_000;
+/// Share of a line that must be speech, for the same reason: 1.6 s of speech
+/// in a 5.7 s line still scored 0.56 against its own voice, and six such
+/// lines made that person a second speaker.
+const MIN_SPEECH_SHARE_FOR_NEW_SPEAKER: f32 = 0.4;
 
 /// Voice-change search inside one segment: 1.5 s windows every 0.75 s. A
 /// window this short still separates two voices, though not well enough to
@@ -152,7 +160,9 @@ impl DiarizationSession {
             return self.clusterer.last_label();
         }
         match self.extractor.compute(samples_16k) {
-            Ok(embedding) if samples_16k.len() < MIN_SAMPLES_FOR_NEW_SPEAKER => {
+            Ok(embedding)
+                if samples_16k.len() < MIN_SAMPLES_FOR_NEW_SPEAKER || mostly_silence(samples_16k) =>
+            {
                 self.clusterer.match_existing(&embedding)
             }
             Ok(embedding) => Some(self.clusterer.assign(&embedding)),
@@ -267,6 +277,21 @@ impl DiarizationSession {
 
 fn names_by_label(voices: Vec<Voiceprint>) -> HashMap<String, String> {
     voices.into_iter().filter_map(|v| Some((v.label, v.name?))).collect()
+}
+
+/// How much of a 16kHz segment is sound rather than the silence around it:
+/// 25 ms frames every 10 ms, within 30 dB of the loudest and above -60 dBFS.
+fn speech_samples(samples: &[f32]) -> usize {
+    const HOP: usize = 160;
+    let energies: Vec<f32> =
+        samples.windows(400).step_by(HOP).map(|frame| frame.iter().map(|x| x * x).sum::<f32>() / 400.0).collect();
+    let floor = (energies.iter().copied().fold(0.0, f32::max) * 1e-3).max(1e-6);
+    energies.iter().filter(|e| **e > floor).count() * HOP
+}
+
+fn mostly_silence(samples: &[f32]) -> bool {
+    let speech = speech_samples(samples);
+    speech < MIN_SPEECH_FOR_NEW_SPEAKER || (speech as f32) < samples.len() as f32 * MIN_SPEECH_SHARE_FOR_NEW_SPEAKER
 }
 
 /// 20 ms at 16 kHz: short enough to land between two words.
@@ -500,6 +525,7 @@ impl LiveDiarization {
 
 #[cfg(test)]
 mod tests {
+    use super::super::voiceprints::fold_extra_voices;
     use super::*;
 
     /// Takes the first two samples as the voice.
@@ -522,7 +548,7 @@ mod tests {
         *live.session.lock().unwrap() = Some(DiarizationSession::with_extractor(Box::new(FakeEmbedder), profiles));
 
         let line = |voice: [f32; 2], len: usize| {
-            let mut samples = vec![0.0; len];
+            let mut samples = vec![0.5; len];
             samples[..2].copy_from_slice(&voice);
             samples
         };
@@ -558,6 +584,49 @@ mod tests {
         assert_eq!(live.guesses_if_changed(&mut seen), None);
     }
 
+    #[test]
+    fn a_line_of_mostly_silence_joins_a_voice_but_never_starts_or_moves_one() {
+        let mut session = DiarizationSession::with_extractor(Box::new(FakeEmbedder), Vec::new());
+        // 3 s long, with this much sound at its start.
+        let mut label = |voice: [f32; 2], speech: usize| {
+            let mut samples = vec![0.0; 48_000];
+            samples[..speech].fill(0.5);
+            samples[..2].copy_from_slice(&voice);
+            session.label_segment(&samples)
+        };
+        assert_eq!(label([0.5, 0.0], 9_600), None);
+        assert_eq!(label([0.5, 0.0], 32_000).as_deref(), Some("Speaker 1"));
+        assert_eq!(label([0.4, 0.3], 9_600).as_deref(), Some("Speaker 1"));
+        assert_eq!(label([0.0, 0.5], 9_600), None);
+        assert_eq!(label([0.0, 0.5], 32_000).as_deref(), Some("Speaker 2"));
+        let voices = session.voiceprints();
+        assert_eq!(voices.iter().map(|v| (v.segments, v.lines)).collect::<Vec<_>>(), [(1, 2), (1, 1)]);
+        assert_eq!(voices[0].embedding, [1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_long_line_needs_more_than_a_second_of_speech_to_start_a_voice() {
+        // 6 s long: 1.6 s of speech is a quarter of it, 3 s is half.
+        let line = |speech: usize| {
+            let mut samples = vec![0.0; 96_000];
+            samples[..speech].fill(0.5);
+            samples
+        };
+        assert!(mostly_silence(&line(25_600)));
+        assert!(!mostly_silence(&line(48_000)));
+        assert!(!mostly_silence(&line(25_600)[..48_000]));
+    }
+
+    #[test]
+    fn speech_is_measured_against_the_loudest_part() {
+        assert_eq!(speech_samples(&[0.0; 48_000]), 0);
+        assert_eq!(speech_samples(&[0.0; 100]), 0);
+        // Quiet speech counts; the room noise 40 dB under it does not.
+        let mut samples = vec![0.0002; 48_000];
+        samples[16_000..32_000].fill(0.02);
+        assert!((15_600..=16_800).contains(&speech_samples(&samples)));
+    }
+
     /// Replays a recorded meeting through the labeling, for tuning against
     /// an answer key: `cargo test --lib replay_meeting -- --ignored`.
     /// OMN_REPLAY_PCM: 16 kHz mono f32le; OMN_REPLAY_SEGMENTS: JSON
@@ -566,7 +635,8 @@ mod tests {
     /// OMN_MAX_SPEAKERS and OMN_THRESHOLD override the clustering settings.
     /// OMN_REPLAY_SOURCES: optional JSON ["mic"|"system", ...] per segment;
     /// mic segments teach the user's voice, and system segments in it come
-    /// out as "Me". The voices found to be the user at the end are printed.
+    /// out as "Me". The voices found to be the user at the end are printed,
+    /// and the folds made at stop are applied.
     #[test]
     #[ignore]
     fn replay_meeting() {
@@ -581,7 +651,7 @@ mod tests {
         let sources: Option<Vec<String>> = std::env::var("OMN_REPLAY_SOURCES")
             .ok()
             .map(|path| serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap());
-        let labels: Vec<Option<String>> = segments
+        let mut labels: Vec<Option<String>> = segments
             .iter()
             .enumerate()
             .map(|(i, &(start, end))| {
@@ -598,7 +668,15 @@ mod tests {
                 }
             })
             .collect();
-        println!("own voice at the end: {:?}", session.own_voice_labels());
+        let own_voice = session.own_voice_labels();
+        println!("own voice at the end: {:?}", own_voice);
+        let (_, folds) = fold_extra_voices(session.voiceprints(), &own_voice);
+        println!("folds at stop: {:?}", folds);
+        for label in &mut labels {
+            if let Some(target) = label.as_ref().and_then(|l| folds.get(l)) {
+                *label = target.clone();
+            }
+        }
         std::fs::write(var("OMN_REPLAY_OUT"), serde_json::to_string(&labels).unwrap()).unwrap();
         if let Ok(path) = std::env::var("OMN_REPLAY_EMBEDDINGS") {
             let embeddings: Vec<Option<Vec<f32>>> = segments
