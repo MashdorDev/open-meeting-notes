@@ -1,7 +1,9 @@
+#[cfg(not(feature = "metal"))]
+use std::ffi::CString;
 use std::io::{self, BufRead, Write};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
-use std::pin::pin;
+use std::path::{Path, PathBuf};
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -13,6 +15,8 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel};
+#[cfg(not(feature = "metal"))]
+use llama_cpp_2::{list_llama_ggml_backend_devices, max_devices, LlamaBackendDeviceType};
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -37,7 +41,11 @@ enum Request {
         penalty_last_n: Option<i32>,
         stop_tokens: Option<Vec<String>>,
     },
-    Ping,
+    /// With a model, loads it first, so that the answer names its device
+    Ping {
+        context_size: Option<u32>,
+        model_path: Option<String>,
+    },
     Shutdown,
 }
 
@@ -128,26 +136,13 @@ impl SamplingConfig {
 // ============================================================================
 
 /// Detect available VRAM in GB
+#[cfg(feature = "metal")]
 fn detect_vram_gb() -> f32 {
-    #[cfg(feature = "metal")]
-    {
-        // macOS Metal: Query recommended max working set size
-        if let Some(vram) = detect_metal_vram() {
-            eprintln!("Metal VRAM detected: {:.2} GB", vram);
-            return vram;
-        }
+    // macOS Metal: Query recommended max working set size
+    if let Some(vram) = detect_metal_vram() {
+        eprintln!("Metal VRAM detected: {:.2} GB", vram);
+        return vram;
     }
-
-    #[cfg(feature = "cuda")]
-    {
-        // NVIDIA CUDA: Query device memory
-        if let Some(vram) = detect_cuda_vram() {
-            eprintln!("CUDA VRAM detected: {:.2} GB", vram);
-            return vram;
-        }
-    }
-
-    /// TODO: Vulkan VRAM detection
 
     eprintln!("VRAM detection not available, using conservative estimate");
     4.0 // Conservative fallback
@@ -172,25 +167,10 @@ fn detect_metal_vram() -> Option<f32> {
     None
 }
 
-#[cfg(feature = "cuda")]
-fn detect_cuda_vram() -> Option<f32> {
-    // Use nvidia-smi to query VRAM
-    if let Ok(output) = std::process::Command::new("nvidia-smi")
-        .args(&["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
-        .output()
-    {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            if let Ok(mb) = stdout.trim().parse::<f32>() {
-                return Some(mb / 1024.0); // Convert MB to GB
-            }
-        }
-    }
-    None
-}
-
 /// Calculate safe GPU layer count based on VRAM, model file size, and context size
+#[cfg(feature = "metal")]
 fn calculate_gpu_layers(
-    model_path: &PathBuf,
+    model_path: &Path,
     model_layers: u32,
     vram_gb: f32,
     context_size: u32,
@@ -259,7 +239,8 @@ fn calculate_gpu_layers(
 }
 
 /// Get default GPU layer count with smart detection
-fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
+#[cfg(feature = "metal")]
+fn get_default_gpu_layers(model_path: &Path, context_size: u32) -> u32 {
     let vram = detect_vram_gb();
     // TODO: Use actual model metadata instead of heuristics
     // Heuristic: Estimate total layers based on file size
@@ -274,6 +255,63 @@ fn get_default_gpu_layers(model_path: &PathBuf, context_size: u32) -> u32 {
     calculate_gpu_layers(model_path, estimated_layers, vram, context_size)
 }
 
+/// GPU memory to leave free for the screen and the transcription model
+#[cfg(not(feature = "metal"))]
+const GPU_MARGIN_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Whole model on the graphics card with the most free memory, or None if it
+/// does not fit. A half offloaded model or an integrated GPU can be as slow as
+/// the CPU, while the app sends a GPU chunks that a CPU cannot finish in time.
+#[cfg(not(feature = "metal"))]
+fn gpu_model_params(model_path: &Path, context_size: u32) -> Option<LlamaModelParams> {
+    let device = list_llama_ggml_backend_devices()
+        .into_iter()
+        .filter(|device| device.device_type == LlamaBackendDeviceType::Gpu)
+        .max_by_key(|device| device.memory_free)?;
+
+    let params = LlamaModelParams::default()
+        .with_devices(&[device.index])
+        .ok()?
+        .with_n_gpu_layers(u32::MAX);
+    let mut params = Box::pin(params);
+    let path = CString::new(model_path.to_str()?).ok()?;
+    // With the layers set, this only checks that everything fits
+    let fit = params.as_mut().fit_params(
+        &path,
+        &mut context_params(context_size).ok()?,
+        &mut vec![GPU_MARGIN_BYTES; max_devices()],
+        context_size,
+        3, // GGML_LOG_LEVEL_WARN
+    );
+    eprintln!(
+        "{} with {} MB free: {}",
+        device.description,
+        device.memory_free / 1024 / 1024,
+        if fit.is_ok() { "fits the model" } else { "too little memory" }
+    );
+    fit.ok()?;
+    Some(*Pin::into_inner(params))
+}
+
+fn context_params(context_size: u32) -> Result<LlamaContextParams> {
+    // Calculate thread count (conservative default: max(1, (Cores / 2) + 2))
+    // This ensures the UI thread is never starved
+    let threads: i32 = std::thread::available_parallelism()
+        .map(|n| {
+            let cores = n.get() as i32;
+            ((cores / 2) + 2).max(1)
+        })
+        .unwrap_or(2);
+
+    Ok(LlamaContextParams::default()
+        .with_n_ctx(Some(
+            NonZeroU32::new(context_size).context("Invalid ctx size")?,
+        ))
+        .with_n_batch(context_size)
+        .with_n_threads(threads)
+        .with_n_threads_batch(threads))
+}
+
 // ============================================================================
 // Model State Management
 // ============================================================================
@@ -283,6 +321,7 @@ struct ModelState {
     model: Option<LlamaModel>,
     model_path: Option<PathBuf>,
     context_size: u32,
+    on_gpu: bool,
     last_activity: Arc<AtomicU64>,
 }
 
@@ -294,6 +333,7 @@ impl ModelState {
             model: None,
             model_path: None,
             context_size: 2048,
+            on_gpu: false,
             last_activity: Arc::new(AtomicU64::new(Self::current_timestamp())),
         })
     }
@@ -326,23 +366,57 @@ impl ModelState {
 
         eprintln!("📥 Loading model: {}", model_path.display());
 
-        // Detect GPU layers
-        let gpu_layers = get_default_gpu_layers(&model_path, context_size);
-
-        // Configure model parameters with GPU offload
-        let model_params = LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
-        let model_params = pin!(model_params);
-
-        let model = LlamaModel::load_from_file(&self.backend, model_path.clone(), &model_params)
-            .with_context(|| format!("unable to load model at {:?}", model_path))?;
+        // Free the old model first, so that its memory counts as free
+        self.unload_model();
+        let (model, on_gpu) = self.load_model(&model_path, context_size)?;
 
         self.model = Some(model);
+        self.on_gpu = on_gpu;
         self.model_path = Some(model_path);
         self.context_size = context_size;
         self.update_activity();
 
         eprintln!("✅ Model loaded successfully");
         Ok(())
+    }
+
+    fn unload_model(&mut self) {
+        self.model = None;
+        self.model_path = None;
+        self.on_gpu = false;
+    }
+
+    #[cfg(feature = "metal")]
+    fn load_model(&self, model_path: &Path, context_size: u32) -> Result<(LlamaModel, bool)> {
+        let gpu_layers = get_default_gpu_layers(model_path, context_size);
+        let params = LlamaModelParams::default().with_n_gpu_layers(gpu_layers);
+        let model = self.load_with(model_path, params)?;
+        Ok((model, self.backend.supports_gpu_offload()))
+    }
+
+    #[cfg(not(feature = "metal"))]
+    fn load_model(&self, model_path: &Path, context_size: u32) -> Result<(LlamaModel, bool)> {
+        if let Some(params) = gpu_model_params(model_path, context_size) {
+            // The context takes GPU memory too, so try it before choosing the GPU
+            let loaded = self.load_with(model_path, params).and_then(|model| {
+                model.new_context(&self.backend, context_params(context_size)?)?;
+                Ok(model)
+            });
+            match loaded {
+                Ok(model) => return Ok((model, true)),
+                Err(e) => eprintln!("Loading on the GPU failed, using the CPU: {:#}", e),
+            }
+        }
+
+        // An empty device list also keeps single operations off the GPU
+        let params = LlamaModelParams::default().with_devices(&[])?;
+        Ok((self.load_with(model_path, params)?, false))
+    }
+
+    fn load_with(&self, model_path: &Path, params: LlamaModelParams) -> Result<LlamaModel> {
+        let params: Pin<&mut LlamaModelParams> = pin!(params);
+        LlamaModel::load_from_file(&self.backend, model_path, &params)
+            .with_context(|| format!("unable to load model at {:?}", model_path))
     }
 
     fn generate(
@@ -355,22 +429,7 @@ impl ModelState {
         let start_time = Instant::now();
         let model = self.model.as_ref().context("Model not loaded")?;
 
-        // Calculate thread count (conservative default: max(1, (Cores / 2) + 2))
-        // This ensures the UI thread is never starved
-        let threads: i32 = std::thread::available_parallelism()
-            .map(|n| {
-                let cores = n.get() as i32;
-                ((cores / 2) + 2).max(1)
-            })
-            .unwrap_or(2);
-
-        let ctx_params = LlamaContextParams::default()
-            .with_n_ctx(Some(
-                NonZeroU32::new(self.context_size).context("Invalid ctx size")?,
-            ))
-            .with_n_batch(self.context_size)
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads);
+        let ctx_params = context_params(self.context_size)?;
 
         let mut ctx = model
             .new_context(&self.backend, ctx_params)
@@ -661,6 +720,8 @@ fn main() -> Result<()> {
                             Err(e) => {
                                 // Stay up for a retry even if the failed run outlasted the idle timeout
                                 state.update_activity();
+                                // and let the retry choose the device again
+                                state.unload_model();
                                 send_response(&Response::Response {
                                     text: String::new(),
                                     error: Some(format!("Generation failed: {}", e)),
@@ -668,10 +729,21 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    Ok(Request::Ping) => {
+                    Ok(Request::Ping {
+                        context_size,
+                        model_path,
+                    }) => {
                         state.update_activity();
-                        send_response(&Response::Pong {
-                            gpu: state.backend.supports_gpu_offload(),
+                        let loaded = match model_path {
+                            Some(path) => state
+                                .load_model_if_needed(path.into(), context_size.unwrap_or(2048)),
+                            None => Ok(()),
+                        };
+                        send_response(&match loaded {
+                            Ok(()) => Response::Pong { gpu: state.on_gpu },
+                            Err(e) => Response::Error {
+                                message: format!("Failed to load model: {}", e),
+                            },
                         })?;
                     }
                     Ok(Request::Shutdown) => {
@@ -701,6 +773,19 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_works_with_and_without_a_model() {
+        for (json, model) in [
+            (r#"{"type":"ping"}"#, None),
+            (r#"{"type":"ping","model_path":"m.gguf","context_size":4096}"#, Some("m.gguf")),
+        ] {
+            let Request::Ping { model_path, .. } = serde_json::from_str(json).unwrap() else {
+                panic!("expected ping request");
+            };
+            assert_eq!(model_path.as_deref(), model);
+        }
+    }
 
     #[test]
     fn generate_request_defaults_penalties_when_omitted() {

@@ -484,7 +484,8 @@ impl SummaryService {
                             .await
                             .unwrap_or_else(|e| {
                                 warn!("Could not ask the helper for its device: {}", e);
-                                true
+                                // Smaller chunks also work on a GPU, large ones time out on a CPU
+                                cfg!(target_os = "macos")
                             })
                         }
                         None => true,
